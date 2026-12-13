@@ -8,6 +8,7 @@ import {
   Play,
   RefreshCw,
   Search,
+  ShieldCheck,
   SlidersHorizontal,
   Upload,
 } from 'lucide-react';
@@ -17,11 +18,16 @@ import type {
   ModbusRegisterEntry,
   ModbusRegisterMap,
 } from '../types/modbus';
+import type { Iec62443AuditReport, SimulatorSecurityProfile } from '../types/modbusSecurity';
 import {
   formatModbusAddressHex,
   planModbusPollBatches,
   validateModbusMapJson,
 } from '../utils/modbusEngine';
+import {
+  type AuditProgressState,
+  ModbusSecurityAuditView,
+} from './ModbusSecurityAuditView';
 
 interface ModbusViewportProps {
   maps: ModbusRegisterMap[];
@@ -42,6 +48,15 @@ interface ModbusViewportProps {
   onWriteCoil: (entry: ModbusRegisterEntry, value: boolean) => void;
   onWriteRegister: (entry: ModbusRegisterEntry, rawInput: string) => void;
   onConnectClick: () => void;
+  auditRunning: boolean;
+  auditProgress: AuditProgressState | null;
+  auditReport: Iec62443AuditReport | null;
+  auditError: string | null;
+  isModbusSimulatorActive: boolean;
+  simSecurityProfile: SimulatorSecurityProfile;
+  onChangeSimSecurityProfile: (profile: SimulatorSecurityProfile) => void;
+  onRunAudit: () => void;
+  onAbortAudit: () => void;
 }
 
 const TABLE_LABELS: Record<ModbusRegisterEntry['table'], string> = {
@@ -77,7 +92,17 @@ export function ModbusViewport({
   onWriteCoil,
   onWriteRegister,
   onConnectClick,
+  auditRunning,
+  auditProgress,
+  auditReport,
+  auditError,
+  isModbusSimulatorActive,
+  simSecurityProfile,
+  onChangeSimSecurityProfile,
+  onRunAudit,
+  onAbortAudit,
 }: ModbusViewportProps) {
+  const [subView, setSubView] = useState<'monitor' | 'audit'>('monitor');
   const [tableFilter, setTableFilter] = useState<'all' | 'registers' | 'coils' | 'rw'>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [expandedEntryIds, setExpandedEntryIds] = useState<Record<string, boolean>>({});
@@ -139,14 +164,40 @@ export function ModbusViewport({
   return (
     <div className="flex-1 min-h-0 flex flex-col bg-white dark:bg-[#0B0F17]">
       {/* Modbus Control Header */}
-      <div className="px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B0F17] flex flex-wrap items-center justify-between gap-3">
-        {/* Left: Map Selection + JSON Upload + Config */}
+      <div className="no-print px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B0F17] flex flex-wrap items-center justify-between gap-3">
+        {/* Left: Sub-View Switcher + Map Selection + JSON Upload + Config */}
         <div className="flex items-center gap-2 flex-wrap">
+          <div className="inline-flex items-center rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-100/80 dark:bg-[#131A27] p-0.5 text-xs">
+            <button
+              type="button"
+              onClick={() => setSubView('monitor')}
+              className={`px-2.5 py-1 rounded-md font-medium transition-colors cursor-pointer ${
+                subView === 'monitor'
+                  ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-xs'
+                  : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+              }`}
+            >
+              Live Monitor
+            </button>
+            <button
+              type="button"
+              onClick={() => setSubView('audit')}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md font-medium transition-colors cursor-pointer ${
+                subView === 'audit'
+                  ? 'bg-white dark:bg-slate-800 text-sky-700 dark:text-sky-300 shadow-xs'
+                  : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+              }`}
+            >
+              <ShieldCheck className="w-3.5 h-3.5" />
+              IEC 62443-4-2 SL-1 Audit
+            </button>
+          </div>
+
           <select
             value={activeMap.id}
             onChange={(e) => onSelectMap(e.target.value)}
             aria-label="Modbus register map"
-            className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131A27] px-2.5 py-1.5 text-xs font-medium text-slate-800 dark:text-slate-100 max-w-[270px]"
+            className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131A27] px-2.5 py-1.5 text-xs font-medium text-slate-800 dark:text-slate-100 max-w-[240px]"
           >
             {maps.map((m) => (
               <option key={m.id} value={m.id}>
@@ -185,80 +236,101 @@ export function ModbusViewport({
           </div>
         </div>
 
-        {/* Right: Poll Controls + Health Counters */}
-        <div className="flex items-center gap-2 flex-wrap">
-          <div className="flex items-center gap-2 text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 mr-1">
-            <span className="text-emerald-600 dark:text-emerald-400">OK {pollStats.okCount}</span>
-            <span>·</span>
-            <span className={totalErrors > 0 ? 'text-rose-600 dark:text-rose-400 font-semibold' : ''}>
-              Err {totalErrors}
-            </span>
-            {pollStats.lastLatencyMs !== null && (
+        {/* Right: Poll Controls + Health Counters (shown in Live Monitor sub-view) */}
+        {subView === 'monitor' && (
+          <div className="flex items-center gap-2 flex-wrap">
+            <div className="flex items-center gap-2 text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 mr-1">
+              <span className="text-emerald-600 dark:text-emerald-400">OK {pollStats.okCount}</span>
+              <span>·</span>
+              <span className={totalErrors > 0 ? 'text-rose-600 dark:text-rose-400 font-semibold' : ''}>
+                Err {totalErrors}
+              </span>
+              {pollStats.lastLatencyMs !== null && (
+                <>
+                  <span>·</span>
+                  <span>{pollStats.lastLatencyMs}ms</span>
+                </>
+              )}
+            </div>
+
+            {passiveMode ? (
+              <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-amber-500/40 bg-amber-50/70 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300 text-xs font-medium">
+                <Lock className="w-3.5 h-3.5" />
+                Passive Bus Sniffing
+              </div>
+            ) : (
               <>
-                <span>·</span>
-                <span>{pollStats.lastLatencyMs}ms</span>
+                <select
+                  value={activeMap.pollIntervalMs}
+                  onChange={(e) => onUpdatePollInterval(Number(e.target.value))}
+                  aria-label="Poll interval"
+                  className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131A27] px-2 py-1.5 text-xs font-mono text-slate-700 dark:text-slate-200"
+                >
+                  <option value={250}>250 ms</option>
+                  <option value={500}>500 ms</option>
+                  <option value={750}>750 ms</option>
+                  <option value={1000}>1000 ms</option>
+                  <option value={2000}>2000 ms</option>
+                  <option value={5000}>5000 ms</option>
+                </select>
+
+                <button
+                  type="button"
+                  onClick={onPollOnce}
+                  disabled={!isConnected || auditRunning}
+                  title="Poll all batches once"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131A27] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  Poll Once
+                </button>
+
+                <button
+                  type="button"
+                  onClick={onTogglePolling}
+                  disabled={!isConnected || auditRunning}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                    isPolling
+                      ? 'bg-amber-600 hover:bg-amber-700 text-white'
+                      : 'bg-sky-600 hover:bg-sky-700 text-white'
+                  }`}
+                >
+                  {isPolling ? (
+                    <>
+                      <Pause className="w-3.5 h-3.5" />
+                      Pause Poll
+                    </>
+                  ) : (
+                    <>
+                      <Play className="w-3.5 h-3.5" />
+                      Start Poll
+                    </>
+                  )}
+                </button>
               </>
             )}
           </div>
-
-          {passiveMode ? (
-            <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-amber-500/40 bg-amber-50/70 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300 text-xs font-medium">
-              <Lock className="w-3.5 h-3.5" />
-              Passive Bus Sniffing
-            </div>
-          ) : (
-            <>
-              <select
-                value={activeMap.pollIntervalMs}
-                onChange={(e) => onUpdatePollInterval(Number(e.target.value))}
-                aria-label="Poll interval"
-                className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131A27] px-2 py-1.5 text-xs font-mono text-slate-700 dark:text-slate-200"
-              >
-                <option value={250}>250 ms</option>
-                <option value={500}>500 ms</option>
-                <option value={750}>750 ms</option>
-                <option value={1000}>1000 ms</option>
-                <option value={2000}>2000 ms</option>
-                <option value={5000}>5000 ms</option>
-              </select>
-
-              <button
-                type="button"
-                onClick={onPollOnce}
-                disabled={!isConnected}
-                title="Poll all batches once"
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131A27] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
-              >
-                <RefreshCw className="w-3.5 h-3.5" />
-                Poll Once
-              </button>
-
-              <button
-                type="button"
-                onClick={onTogglePolling}
-                disabled={!isConnected}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
-                  isPolling
-                    ? 'bg-amber-600 hover:bg-amber-700 text-white'
-                    : 'bg-sky-600 hover:bg-sky-700 text-white'
-                }`}
-              >
-                {isPolling ? (
-                  <>
-                    <Pause className="w-3.5 h-3.5" />
-                    Pause Poll
-                  </>
-                ) : (
-                  <>
-                    <Play className="w-3.5 h-3.5" />
-                    Start Poll
-                  </>
-                )}
-              </button>
-            </>
-          )}
-        </div>
+        )}
       </div>
+
+      {subView === 'audit' ? (
+        <ModbusSecurityAuditView
+          activeMap={activeMap}
+          isConnected={isConnected}
+          passiveMode={passiveMode}
+          isRunning={auditRunning}
+          progress={auditProgress}
+          report={auditReport}
+          errorMessage={auditError}
+          isModbusSimulatorActive={isModbusSimulatorActive}
+          simSecurityProfile={simSecurityProfile}
+          onChangeSimSecurityProfile={onChangeSimSecurityProfile}
+          onRunAudit={onRunAudit}
+          onAbortAudit={onAbortAudit}
+          onConnectClick={onConnectClick}
+        />
+      ) : (
+        <>
 
       {/* Filter + Notice Sub-bar */}
       <div className="px-4 py-1.5 border-b border-slate-200 dark:border-slate-800/80 bg-slate-50/50 dark:bg-[#0E131E] flex flex-wrap items-center justify-between gap-3">
@@ -537,6 +609,8 @@ export function ModbusViewport({
           </tbody>
         </table>
       </div>
+        </>
+      )}
     </div>
   );
 }

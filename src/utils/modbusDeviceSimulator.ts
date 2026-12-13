@@ -1,8 +1,10 @@
+import type { SimulatorSecurityProfile } from '../types/modbusSecurity';
 import { computeModbusCrc16, verifyModbusCrc16 } from './serialProtocol';
 
 /**
  * Stateful generic Modbus RTU 3-phase power monitor & relay simulator
- * supporting FC01/02/03/04 reads and FC05/06/15/16 writes.
+ * supporting FC01/02/03/04 reads, FC05/06/15/16 writes, and selectable
+ * Unprotected vs. Hardened (IEC 62443-4-2 SL-1) behavior.
  */
 export class GenericModbusRelaySimulator {
   private slaveId: number;
@@ -11,10 +13,19 @@ export class GenericModbusRelaySimulator {
   private lastFaultCode = 0; // 0 = No active fault
   private overvoltageSetpointRaw = 2530; // 253.0 V (scale 0.1)
   private tick = 0;
+  private securityProfile: SimulatorSecurityProfile = 'unprotected';
 
   constructor(slaveId = 1) {
     this.slaveId = slaveId;
     this.resetHealthyState();
+  }
+
+  public setSecurityProfile(profile: SimulatorSecurityProfile): void {
+    this.securityProfile = profile;
+  }
+
+  public getSecurityProfile(): SimulatorSecurityProfile {
+    return this.securityProfile;
   }
 
   public resetHealthyState(): void {
@@ -129,6 +140,9 @@ export class GenericModbusRelaySimulator {
       if (param !== 0xff00 && param !== 0x0000) {
         return this.buildException(fc, 0x03);
       }
+      if (this.securityProfile === 'hardened') {
+        return this.buildException(fc, 0x04);
+      }
       const nextVal = param === 0xff00;
       const prevTrip = this.coils[0x0020];
       this.coils[startAddr] = nextVal;
@@ -147,6 +161,9 @@ export class GenericModbusRelaySimulator {
 
     if (fc === 0x06) {
       if (startAddr === 0x0010) {
+        if (this.securityProfile === 'hardened') {
+          return this.buildException(fc, 0x04);
+        }
         const prevTrip = this.coils[0x0020];
         for (let b = 0; b < 8; b++) {
           this.coils[0x0020 + b] = Boolean((param >> b) & 1);
@@ -164,6 +181,12 @@ export class GenericModbusRelaySimulator {
         return [...bytes];
       }
       if (startAddr === 0x0011) {
+        if (this.securityProfile === 'hardened') {
+          if (param < 2000 || param > 2650) {
+            return this.buildException(fc, 0x03);
+          }
+          return this.buildException(fc, 0x04);
+        }
         this.overvoltageSetpointRaw = param & 0xffff;
         return [...bytes];
       }
@@ -172,8 +195,15 @@ export class GenericModbusRelaySimulator {
 
     if (fc === 0x0f) {
       const qty = param;
+      const byteCount = bytes[6] ?? 0;
+      if (qty < 1 || byteCount !== Math.ceil(qty / 8) || bytes.length !== 9 + byteCount) {
+        return this.buildException(fc, 0x03);
+      }
       if (startAddr < 0x0020 || startAddr + qty > 0x0030) {
         return this.buildException(fc, 0x02);
+      }
+      if (this.securityProfile === 'hardened') {
+        return this.buildException(fc, 0x04);
       }
       const prevTrip = this.coils[0x0020];
       for (let i = 0; i < qty; i++) {
@@ -199,16 +229,29 @@ export class GenericModbusRelaySimulator {
 
     if (fc === 0x10) {
       const qty = param;
-      if (qty !== 1 || bytes.length < 11) {
+      const byteCount = bytes[6] ?? 0;
+      if (qty < 1 || byteCount !== qty * 2 || bytes.length !== 9 + byteCount) {
+        return this.buildException(fc, 0x03);
+      }
+      if (qty !== 1) {
         return this.buildException(fc, 0x02);
       }
       const word = ((bytes[7] & 0xff) << 8) | (bytes[8] & 0xff);
       if (startAddr === 0x0010) {
+        if (this.securityProfile === 'hardened') {
+          return this.buildException(fc, 0x04);
+        }
         for (let b = 0; b < 8; b++) {
           this.coils[0x0020 + b] = Boolean((word >> b) & 1);
         }
         this.syncState();
       } else if (startAddr === 0x0011) {
+        if (this.securityProfile === 'hardened') {
+          if (word < 2000 || word > 2650) {
+            return this.buildException(fc, 0x03);
+          }
+          return this.buildException(fc, 0x04);
+        }
         this.overvoltageSetpointRaw = word;
       } else {
         return this.buildException(fc, 0x02);

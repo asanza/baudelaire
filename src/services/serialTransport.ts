@@ -1,3 +1,4 @@
+import type { SimulatorSecurityProfile } from '../types/modbusSecurity';
 import type { PortDescriptor, SerialPortConfig, SimulatorProfile } from '../types/serial';
 import { GenericModbusRelaySimulator } from '../utils/modbusDeviceSimulator';
 import { computeModbusCrc16, formatHexBytes, verifyModbusCrc16 } from '../utils/serialProtocol';
@@ -61,6 +62,14 @@ export class SerialTransportManager {
 
   constructor(callbacks: SerialTransportCallbacks) {
     this.callbacks = callbacks;
+  }
+
+  public setModbusSimSecurityProfile(profile: SimulatorSecurityProfile): void {
+    this.modbusRelaySim.setSecurityProfile(profile);
+  }
+
+  public getModbusSimSecurityProfile(): SimulatorSecurityProfile {
+    return this.modbusRelaySim.getSecurityProfile();
   }
 
   public isElectronAvailable(): boolean {

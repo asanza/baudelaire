@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { LeftSidebar } from './components/LeftSidebar';
 import { ModbusConfigModal } from './components/ModbusConfigModal';
+import type { AuditProgressState } from './components/ModbusSecurityAuditView';
 import { ModbusViewport } from './components/ModbusViewport';
 import { PlotConfigModal } from './components/PlotConfigModal';
 import { PlotterViewport } from './components/PlotterViewport';
@@ -18,6 +19,7 @@ import type {
   ModbusRegisterEntry,
   ModbusRegisterMap,
 } from './types/modbus';
+import type { Iec62443AuditReport, SimulatorSecurityProfile } from './types/modbusSecurity';
 import type { PlotProfile, PlotSamplePoint, PlotXAxisMode } from './types/plotter';
 import type {
   MacroItem,
@@ -50,6 +52,7 @@ import {
   StreamFramer,
   type FramedPacket,
 } from './utils/plotEngine';
+import { runIec62443Sl1Audit } from './utils/modbusSecurityEngine';
 import { runAutomatedTestScript } from './utils/scriptRunner';
 import {
   computeModbusCrc16,
@@ -190,6 +193,15 @@ export default function App() {
     ok: boolean;
     message: string;
   } | null>(null);
+
+  // IEC 62443-4-2 SL-1 Security Audit State
+  const [auditRunning, setAuditRunning] = useState(false);
+  const [auditProgress, setAuditProgress] = useState<AuditProgressState | null>(null);
+  const [auditReport, setAuditReport] = useState<Iec62443AuditReport | null>(null);
+  const [auditError, setAuditError] = useState<string | null>(null);
+  const [simSecurityProfile, setSimSecurityProfile] =
+    useState<SimulatorSecurityProfile>('unprotected');
+  const auditAbortRef = useRef<AbortController | null>(null);
 
   const activeModbusMap =
     modbusMaps.find((m) => m.id === activeModbusMapId) ||
@@ -891,6 +903,90 @@ export default function App() {
     await pollModbusOnce();
   };
 
+  const handleChangeSimSecurityProfile = (profile: SimulatorSecurityProfile) => {
+    setSimSecurityProfile(profile);
+    transportRef.current?.setModbusSimSecurityProfile(profile);
+  };
+
+  const awaitRawModbusReply = useCallback(
+    (timeoutMs: number, isCompleteFrame: (acc: number[]) => boolean): Promise<number[] | null> => {
+      return new Promise((resolve) => {
+        const buffer: number[] = [];
+        let settled = false;
+        let timer = 0;
+
+        const finish = (res: number[] | null) => {
+          if (settled) return;
+          settled = true;
+          window.clearTimeout(timer);
+          frameListenersRef.current.delete(onFrame);
+          resolve(res);
+        };
+
+        const onFrame = (frame: SerialFrame) => {
+          if (frame.direction !== 'RX' && frame.direction !== 'BUS') return;
+          buffer.push(...frame.bytes);
+          if (isCompleteFrame(buffer)) {
+            finish([...buffer]);
+          }
+        };
+
+        frameListenersRef.current.add(onFrame);
+        timer = window.setTimeout(() => finish(null), Math.max(80, timeoutMs));
+      });
+    },
+    []
+  );
+
+  const handleRunIec62443Audit = async () => {
+    if (!isConnectedRef.current || passiveModeRef.current || auditRunning) return;
+
+    auditAbortRef.current?.abort();
+    const controller = new AbortController();
+    auditAbortRef.current = controller;
+
+    setModbusPolling(false);
+    setAuditRunning(true);
+    setAuditError(null);
+    setAuditReport(null);
+    setAuditProgress({ completed: 0, total: 9, currentName: 'Initializing active probes...' });
+
+    const portLabel = selectedPort?.label || config.portPath;
+    const serialParams = `${config.baudRate} ${config.dataBits}${config.parity[0].toUpperCase()}${config.stopBits}`;
+
+    try {
+      await runModbusTransaction(async () => {
+        const report = await runIec62443Sl1Audit({
+          map: activeModbusMapRef.current,
+          portLabel,
+          serialParams,
+          transport: {
+            sendBytes: sendBytesToPort,
+            awaitRawReply: awaitRawModbusReply,
+            isAborted: () => controller.signal.aborted || !isConnectedRef.current,
+          },
+          onProgress: (completed, total, currentName) => {
+            setAuditProgress({ completed, total, currentName });
+          },
+        });
+        if (!controller.signal.aborted) {
+          setAuditReport(report);
+        } else {
+          setAuditError('Security audit aborted before completion.');
+        }
+      });
+    } catch (err) {
+      setAuditError(err instanceof Error ? err.message : 'Security audit failed.');
+    } finally {
+      setAuditRunning(false);
+      setAuditProgress(null);
+    }
+  };
+
+  const handleAbortIec62443Audit = () => {
+    auditAbortRef.current?.abort();
+  };
+
   const handleSaveSession = (name: string, notes: string) => {
     const targetFrames = loadedSession ? loadedSession.frames : frames;
     const newSession: SavedSession = {
@@ -1202,6 +1298,15 @@ export default function App() {
               onWriteCoil={(entry, val) => void handleModbusWriteCoil(entry, val)}
               onWriteRegister={(entry, raw) => void handleModbusWriteRegister(entry, raw)}
               onConnectClick={() => void handleConnectToggle()}
+              auditRunning={auditRunning}
+              auditProgress={auditProgress}
+              auditReport={auditReport}
+              auditError={auditError}
+              isModbusSimulatorActive={selectedPort?.simulatorProfile === 'modbus-relay'}
+              simSecurityProfile={simSecurityProfile}
+              onChangeSimSecurityProfile={handleChangeSimSecurityProfile}
+              onRunAudit={() => void handleRunIec62443Audit()}
+              onAbortAudit={handleAbortIec62443Audit}
             />
           }
         />
