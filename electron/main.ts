@@ -66,17 +66,28 @@ app.on('window-all-closed', () => {
   }
 });
 
+interface OpenPortPayload {
+  portPath: string;
+  baudRate: number;
+  dataBits: 7 | 8;
+  parity: 'none' | 'even' | 'odd';
+  stopBits: 1 | 2;
+  flowControl: 'none' | 'hardware';
+  passiveMode: boolean;
+  rs485DeControl: boolean;
+}
+
 ipcMain.handle('serial:list', async () => {
   const { SerialPort } = await import('serialport');
   const ports = await SerialPort.list();
-  return ports.map((p) => ({
+  return ports.map((p: { path: string; manufacturer?: string; serialNumber?: string }) => ({
     path: p.path,
     manufacturer: p.manufacturer,
     serialNumber: p.serialNumber,
   }));
 });
 
-ipcMain.handle('serial:open', async (_event, config) => {
+ipcMain.handle('serial:open', async (_event: unknown, config: OpenPortPayload) => {
   const { SerialPort } = await import('serialport');
 
   if (activePort?.isOpen) {
@@ -136,7 +147,7 @@ ipcMain.handle('serial:close', async () => {
   activePort = null;
 });
 
-ipcMain.handle('serial:write', async (_event, bytes: number[]) => {
+ipcMain.handle('serial:write', async (_event: unknown, bytes: number[]) => {
   if (isPassiveMode) {
     return { ok: false, error: 'Transmit blocked: Passive RS-485 listen mode is active.' };
   }
@@ -155,7 +166,7 @@ ipcMain.handle('serial:write', async (_event, bytes: number[]) => {
   });
 });
 
-ipcMain.handle('serial:signals', async (_event, signals: { rts?: boolean; dtr?: boolean }) => {
+ipcMain.handle('serial:signals', async (_event: unknown, signals: { rts?: boolean; dtr?: boolean }) => {
   if (!activePort?.isOpen) return;
   activePort.set(signals);
 });

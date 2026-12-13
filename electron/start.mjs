@@ -30,6 +30,8 @@ function ensureElectronInstalled() {
   }
 }
 
+const electronBin = buildOnly ? null : ensureElectronInstalled();
+
 console.log('Building Baudelaire web assets for Electron...');
 runSync(npmCmd, ['run', 'build'], { ELECTRON_BUILD: 'true' });
 
@@ -40,7 +42,6 @@ if (buildOnly) {
   process.exit(0);
 }
 
-const electronBin = ensureElectronInstalled();
 console.log('Starting Baudelaire desktop app...');
 
 const child = spawn(String(electronBin), ['.'], {
