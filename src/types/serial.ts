@@ -5,7 +5,12 @@ export type FlowControlType = 'none' | 'hardware';
 export type LineEndingType = 'none' | 'cr' | 'lf' | 'crlf';
 
 export type TransportKind = 'simulator' | 'webserial' | 'electron';
-export type SimulatorProfile = 'rs485-modbus' | 'vt100-shell' | 'telemetry-stream' | 'loopback';
+export type SimulatorProfile =
+  | 'rs485-modbus'
+  | 'modbus-relay'
+  | 'vt100-shell'
+  | 'telemetry-stream'
+  | 'loopback';
 
 export interface SerialPortConfig {
   portPath: string;
@@ -39,7 +44,7 @@ export interface SerialFrame {
   decodedHint?: string; // e.g. "Modbus FC03 Read Regs (CRC OK)"
 }
 
-export type TerminalViewMode = 'packet' | 'vt100' | 'plotter';
+export type TerminalViewMode = 'packet' | 'raw' | 'vt100' | 'plotter' | 'modbus';
 
 export interface MacroItem {
   id: string;

@@ -48,6 +48,95 @@ export function formatAsciiPrintable(bytes: number[]): string {
     .join('');
 }
 
+export function formatRawAsciiString(bytes: number[]): string {
+  // Strip trailing CR/LF line terminators for clean line-by-line ASCII display
+  let end = bytes.length;
+  while (end > 0 && (bytes[end - 1] === 0x0a || bytes[end - 1] === 0x0d)) {
+    end--;
+  }
+
+  const decoder = new TextDecoder('utf-8', { fatal: false });
+  let out = '';
+  let textRun: number[] = [];
+
+  const flushRun = () => {
+    if (textRun.length > 0) {
+      out += decoder.decode(new Uint8Array(textRun));
+      textRun = [];
+    }
+  };
+
+  for (let i = 0; i < end; i++) {
+    const b = bytes[i];
+    if (b === 0x09 || (b >= 0x20 && b !== 0x7f)) {
+      textRun.push(b);
+    } else {
+      flushRun();
+      out += `<0x${b.toString(16).toUpperCase().padStart(2, '0')}>`;
+    }
+  }
+  flushRun();
+
+  return out;
+}
+
+export interface RawTerminalLine {
+  id: string;
+  timestamp: number;
+  direction: SerialFrame['direction'];
+  bytes: number[];
+  sysText?: string;
+  isComplete: boolean;
+}
+
+export function buildRawTerminalLines(
+  frames: SerialFrame[],
+  directionFilter: 'ALL' | 'RX' | 'TX' | 'BUS' = 'ALL'
+): RawTerminalLine[] {
+  const lines: RawTerminalLine[] = [];
+
+  for (const frame of frames) {
+    if (directionFilter !== 'ALL' && frame.direction !== directionFilter) {
+      continue;
+    }
+
+    if (frame.direction === 'SYS') {
+      lines.push({
+        id: frame.id,
+        timestamp: frame.timestamp,
+        direction: 'SYS',
+        bytes: [],
+        sysText: frame.text,
+        isComplete: true,
+      });
+      continue;
+    }
+
+    if (frame.bytes.length === 0) continue;
+
+    let partIdx = 0;
+    for (const b of frame.bytes) {
+      const last = lines[lines.length - 1];
+      if (!last || last.isComplete || last.direction !== frame.direction) {
+        lines.push({
+          id: `${frame.id}-${partIdx++}`,
+          timestamp: frame.timestamp,
+          direction: frame.direction,
+          bytes: [b],
+          isComplete: b === 0x0a,
+        });
+      } else {
+        last.bytes.push(b);
+        if (b === 0x0a) {
+          last.isComplete = true;
+        }
+      }
+    }
+  }
+
+  return lines;
+}
+
 export function encodeAsciiWithLineEnding(text: string, lineEnding: LineEndingType): number[] {
   const encoder = new TextEncoder();
   const base = Array.from(encoder.encode(text));

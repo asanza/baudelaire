@@ -1,14 +1,23 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { LeftSidebar } from './components/LeftSidebar';
+import { ModbusConfigModal } from './components/ModbusConfigModal';
+import { ModbusViewport } from './components/ModbusViewport';
 import { PlotConfigModal } from './components/PlotConfigModal';
 import { PlotterViewport } from './components/PlotterViewport';
 import { RightPanel } from './components/RightPanel';
 import { SaveSessionModal } from './components/SaveSessionModal';
 import { TerminalViewport } from './components/TerminalViewport';
 import { TopBar } from './components/TopBar';
+import { DEFAULT_MODBUS_MAPS } from './data/modbusPresets';
 import { DEFAULT_PLOT_PROFILES } from './data/plotPresets';
 import { DEFAULT_MACROS, DEFAULT_TEST_SCRIPTS } from './data/presets';
 import { SerialTransportManager } from './services/serialTransport';
+import type {
+  ModbusEntryLiveValue,
+  ModbusPollStats,
+  ModbusRegisterEntry,
+  ModbusRegisterMap,
+} from './types/modbus';
 import type { PlotProfile, PlotSamplePoint, PlotXAxisMode } from './types/plotter';
 import type {
   MacroItem,
@@ -21,6 +30,20 @@ import type {
   TerminalViewMode,
   TestScript,
 } from './types/serial';
+import {
+  buildModbusReadRequest,
+  buildModbusWriteMultipleRegistersRequest,
+  buildModbusWriteSingleCoilRequest,
+  buildModbusWriteSingleRegisterRequest,
+  decodeBatchResponseValues,
+  decodePassiveResponseWithQuery,
+  encodeModbusEntryWriteWords,
+  parseModbusReadResponse,
+  parseModbusWriteAck,
+  parsePassiveMasterReadRequest,
+  planModbusPollBatches,
+  type PassiveModbusMasterQuery,
+} from './utils/modbusEngine';
 import {
   autoDetectProfileFromSamples,
   decodeFramedPacket,
@@ -48,6 +71,7 @@ const STORAGE_KEYS = {
   scripts: 'serialbus.scripts',
   sessions: 'serialbus.sessions',
   plotProfiles: 'serialbus.plotProfiles',
+  modbusMaps: 'serialbus.modbusMaps',
 };
 
 const INITIAL_CONFIG: SerialPortConfig = {
@@ -139,7 +163,40 @@ export default function App() {
     plotProfiles[0] ||
     DEFAULT_PLOT_PROFILES[0];
 
-  // Frame refs & subscribers for async test scripts & plotter
+  // Modbus Mode State
+  const [modbusMaps, setModbusMaps] = useState<ModbusRegisterMap[]>(() =>
+    readStorage<ModbusRegisterMap[]>(STORAGE_KEYS.modbusMaps, DEFAULT_MODBUS_MAPS)
+  );
+  const [activeModbusMapId, setActiveModbusMapId] = useState<string>(
+    () =>
+      readStorage<ModbusRegisterMap[]>(STORAGE_KEYS.modbusMaps, DEFAULT_MODBUS_MAPS)[0]?.id ??
+      DEFAULT_MODBUS_MAPS[0].id
+  );
+  const [modbusLiveValues, setModbusLiveValues] = useState<Record<string, ModbusEntryLiveValue>>(
+    {}
+  );
+  const [modbusPollStats, setModbusPollStats] = useState<ModbusPollStats>({
+    okCount: 0,
+    timeoutCount: 0,
+    crcErrorCount: 0,
+    exceptionCount: 0,
+    lastLatencyMs: null,
+    lastPollAt: null,
+  });
+  const [modbusPolling, setModbusPolling] = useState(false);
+  const [modbusConfigOpen, setModbusConfigOpen] = useState(false);
+  const [modbusWriteBusyId, setModbusWriteBusyId] = useState<string | null>(null);
+  const [modbusWriteNotice, setModbusWriteNotice] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
+
+  const activeModbusMap =
+    modbusMaps.find((m) => m.id === activeModbusMapId) ||
+    modbusMaps[0] ||
+    DEFAULT_MODBUS_MAPS[0];
+
+  // Frame refs & subscribers for async test scripts, plotter & modbus
   const lastFrameTimestampRef = useRef<number>(Date.now());
   const framesRef = useRef<SerialFrame[]>([]);
   const frameListenersRef = useRef<Set<(frame: SerialFrame) => void>>(new Set());
@@ -148,6 +205,9 @@ export default function App() {
   const activePlotProfileRef = useRef(activePlotProfile);
   const plotPausedRef = useRef(plotPaused);
   const plotSampleIndexRef = useRef(0);
+  const activeModbusMapRef = useRef(activeModbusMap);
+  const modbusQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const passiveModbusQueryRef = useRef<PassiveModbusMasterQuery | null>(null);
 
   useEffect(() => {
     isConnectedRef.current = isConnected;
@@ -164,6 +224,10 @@ export default function App() {
   useEffect(() => {
     plotPausedRef.current = plotPaused;
   }, [plotPaused]);
+
+  useEffect(() => {
+    activeModbusMapRef.current = activeModbusMap;
+  }, [activeModbusMap]);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
@@ -185,6 +249,10 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem(STORAGE_KEYS.plotProfiles, JSON.stringify(plotProfiles));
   }, [plotProfiles]);
+
+  useEffect(() => {
+    localStorage.setItem(STORAGE_KEYS.modbusMaps, JSON.stringify(modbusMaps));
+  }, [modbusMaps]);
 
   const processFramedPlotPacket = useCallback((packet: FramedPacket) => {
     if (plotPausedRef.current) return;
@@ -229,6 +297,35 @@ export default function App() {
         const packets = plotFramerRef.current.pushBytes(frame.bytes, frame.timestamp);
         for (const pkt of packets) {
           processFramedPlotPacket(pkt);
+        }
+      }
+
+      if (passiveModeRef.current && (frame.direction === 'BUS' || frame.direction === 'RX')) {
+        const masterQuery = parsePassiveMasterReadRequest(frame.bytes, frame.timestamp);
+        if (masterQuery) {
+          passiveModbusQueryRef.current = masterQuery;
+        } else if (passiveModbusQueryRef.current) {
+          const query = passiveModbusQueryRef.current;
+          if (frame.timestamp - query.timestamp <= 600) {
+            const decoded = decodePassiveResponseWithQuery(
+              query,
+              frame.bytes,
+              activeModbusMapRef.current,
+              frame.timestamp
+            );
+            if (decoded && Object.keys(decoded).length > 0) {
+              setModbusLiveValues((prev) => ({ ...prev, ...decoded }));
+              setModbusPollStats((prev) => ({
+                ...prev,
+                okCount: prev.okCount + 1,
+                lastLatencyMs: Math.max(1, frame.timestamp - query.timestamp),
+                lastPollAt: frame.timestamp,
+              }));
+              passiveModbusQueryRef.current = null;
+            }
+          } else {
+            passiveModbusQueryRef.current = null;
+          }
         }
       }
 
@@ -314,6 +411,12 @@ export default function App() {
       }
     } else if (descriptor?.simulatorProfile === 'rs485-modbus') {
       setViewMode('packet');
+    } else if (descriptor?.simulatorProfile === 'modbus-relay') {
+      setViewMode('modbus');
+      if (modbusMaps.some((m) => m.id === 'generic-3ph-monitor')) {
+        setActiveModbusMapId('generic-3ph-monitor');
+      }
+      setModbusPolling(true);
     }
   };
 
@@ -544,6 +647,249 @@ export default function App() {
       window.clearInterval(timer);
     };
   }, [viewMode, isConnected, config.passiveMode, activePlotProfile, sendBytesToPort]);
+
+  // Serialized Modbus RTU exchange helper (prevents RS-485 TX collisions)
+  const runModbusTransaction = useCallback(async (task: () => Promise<void>) => {
+    const prev = modbusQueueRef.current;
+    let release!: () => void;
+    modbusQueueRef.current = new Promise<void>((res) => {
+      release = res;
+    });
+    await prev.catch(() => {});
+    try {
+      await task();
+    } finally {
+      release();
+    }
+  }, []);
+
+  const awaitModbusReply = useCallback(
+    <T extends { kind: string }>(
+      timeoutMs: number,
+      evaluator: (accumulated: number[]) => T | null
+    ): Promise<T | null> => {
+      return new Promise((resolve) => {
+        const buffer: number[] = [];
+        let settled = false;
+        let timer = 0;
+
+        const finish = (res: T | null) => {
+          if (settled) return;
+          settled = true;
+          window.clearTimeout(timer);
+          frameListenersRef.current.delete(onFrame);
+          resolve(res);
+        };
+
+        const onFrame = (frame: SerialFrame) => {
+          if (frame.direction !== 'RX' && frame.direction !== 'BUS') return;
+          buffer.push(...frame.bytes);
+          const candidate = evaluator(buffer);
+          if (candidate) {
+            finish(candidate);
+          }
+        };
+
+        frameListenersRef.current.add(onFrame);
+        timer = window.setTimeout(() => finish(null), Math.max(80, timeoutMs));
+      });
+    },
+    []
+  );
+
+  const pollModbusOnce = useCallback(async () => {
+    if (!isConnectedRef.current || passiveModeRef.current) return;
+    const map = activeModbusMapRef.current;
+    const batches = planModbusPollBatches(map);
+
+    await runModbusTransaction(async () => {
+      for (const batch of batches) {
+        if (!isConnectedRef.current || passiveModeRef.current) break;
+        const reqBytes = buildModbusReadRequest(
+          batch.slaveId,
+          batch.table,
+          batch.startAddress,
+          batch.quantity
+        );
+        const startTs = Date.now();
+        const waitPromise = awaitModbusReply(map.responseTimeoutMs, (acc) => {
+          const parsed = parseModbusReadResponse(acc, batch.slaveId, batch.fc, batch.quantity);
+          if (parsed.kind === 'invalid') return null;
+          return parsed;
+        });
+
+        try {
+          await sendBytesToPort(reqBytes);
+        } catch {
+          break;
+        }
+
+        const parsed = await waitPromise;
+        const latency = Date.now() - startTs;
+
+        if (!parsed) {
+          setModbusPollStats((prev) => ({
+            ...prev,
+            timeoutCount: prev.timeoutCount + 1,
+          }));
+        } else if (parsed.kind === 'crc_error') {
+          setModbusPollStats((prev) => ({
+            ...prev,
+            crcErrorCount: prev.crcErrorCount + 1,
+          }));
+        } else if (parsed.kind === 'exception') {
+          setModbusPollStats((prev) => ({
+            ...prev,
+            exceptionCount: prev.exceptionCount + 1,
+            lastLatencyMs: latency,
+          }));
+        } else {
+          const decoded = decodeBatchResponseValues(
+            batch,
+            parsed,
+            map.defaultWordOrder,
+            Date.now()
+          );
+          setModbusLiveValues((prev) => ({ ...prev, ...decoded }));
+          setModbusPollStats((prev) => ({
+            ...prev,
+            okCount: prev.okCount + 1,
+            lastLatencyMs: latency,
+            lastPollAt: Date.now(),
+          }));
+        }
+
+        await new Promise((r) => window.setTimeout(r, 25));
+      }
+    });
+  }, [awaitModbusReply, runModbusTransaction, sendBytesToPort]);
+
+  // Periodic Modbus polling loop
+  useEffect(() => {
+    if (
+      viewMode !== 'modbus' ||
+      !modbusPolling ||
+      !isConnected ||
+      config.passiveMode
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+    let timer = 0;
+
+    const tick = async () => {
+      if (cancelled) return;
+      await pollModbusOnce();
+      if (!cancelled) {
+        timer = window.setTimeout(
+          () => void tick(),
+          Math.max(100, activeModbusMapRef.current.pollIntervalMs || 750)
+        );
+      }
+    };
+
+    timer = window.setTimeout(() => void tick(), 90);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [viewMode, modbusPolling, isConnected, config.passiveMode, activeModbusMap.id, pollModbusOnce]);
+
+  const handleModbusWriteCoil = async (entry: ModbusRegisterEntry, value: boolean) => {
+    if (!isConnectedRef.current || passiveModeRef.current) return;
+    const map = activeModbusMapRef.current;
+    const sid = entry.slaveId ?? map.slaveId;
+    setModbusWriteBusyId(entry.id);
+    setModbusWriteNotice(null);
+
+    await runModbusTransaction(async () => {
+      const req = buildModbusWriteSingleCoilRequest(sid, entry.address, value);
+      const waitPromise = awaitModbusReply(map.responseTimeoutMs, (acc) => {
+        const ack = parseModbusWriteAck(acc, sid, 0x05);
+        return ack.kind === 'invalid' ? null : ack;
+      });
+      try {
+        await sendBytesToPort(req);
+        const ack = await waitPromise;
+        if (!ack) {
+          setModbusWriteNotice({ ok: false, message: `Write timeout (${entry.meaning})` });
+        } else if (ack.kind === 'ok') {
+          setModbusWriteNotice({
+            ok: true,
+            message: `${entry.meaning} → ${value ? 'ON' : 'OFF'}`,
+          });
+        } else {
+          setModbusWriteNotice({
+            ok: false,
+            message: ack.exceptionMessage || `Write rejected (${ack.kind})`,
+          });
+        }
+      } catch (err) {
+        setModbusWriteNotice({
+          ok: false,
+          message: err instanceof Error ? err.message : 'Write failed',
+        });
+      } finally {
+        setModbusWriteBusyId(null);
+      }
+    });
+
+    await pollModbusOnce();
+  };
+
+  const handleModbusWriteRegister = async (entry: ModbusRegisterEntry, rawInput: string) => {
+    if (!isConnectedRef.current || passiveModeRef.current) return;
+    const map = activeModbusMapRef.current;
+    const encoded = encodeModbusEntryWriteWords(entry, rawInput, map.defaultWordOrder);
+    if (!encoded.ok) {
+      setModbusWriteNotice({ ok: false, message: encoded.error });
+      return;
+    }
+
+    const sid = entry.slaveId ?? map.slaveId;
+    const isSingle = encoded.words.length === 1;
+    const expectedFc = isSingle ? 0x06 : 0x10;
+
+    setModbusWriteBusyId(entry.id);
+    setModbusWriteNotice(null);
+
+    await runModbusTransaction(async () => {
+      const req = isSingle
+        ? buildModbusWriteSingleRegisterRequest(sid, entry.address, encoded.words[0])
+        : buildModbusWriteMultipleRegistersRequest(sid, entry.address, encoded.words);
+      const waitPromise = awaitModbusReply(map.responseTimeoutMs, (acc) => {
+        const ack = parseModbusWriteAck(acc, sid, expectedFc);
+        return ack.kind === 'invalid' ? null : ack;
+      });
+      try {
+        await sendBytesToPort(req);
+        const ack = await waitPromise;
+        if (!ack) {
+          setModbusWriteNotice({ ok: false, message: `Write timeout (${entry.meaning})` });
+        } else if (ack.kind === 'ok') {
+          setModbusWriteNotice({
+            ok: true,
+            message: `Wrote ${rawInput.trim()} to ${entry.meaning}`,
+          });
+        } else {
+          setModbusWriteNotice({
+            ok: false,
+            message: ack.exceptionMessage || `Write rejected (${ack.kind})`,
+          });
+        }
+      } catch (err) {
+        setModbusWriteNotice({
+          ok: false,
+          message: err instanceof Error ? err.message : 'Write failed',
+        });
+      } finally {
+        setModbusWriteBusyId(null);
+      }
+    });
+
+    await pollModbusOnce();
+  };
 
   const handleSaveSession = (name: string, notes: string) => {
     const targetFrames = loadedSession ? loadedSession.frames : frames;
@@ -818,6 +1164,46 @@ export default function App() {
               onConnectClick={() => void handleConnectToggle()}
             />
           }
+          modbusNode={
+            <ModbusViewport
+              maps={modbusMaps}
+              activeMap={activeModbusMap}
+              liveValues={modbusLiveValues}
+              pollStats={modbusPollStats}
+              isPolling={modbusPolling}
+              isConnected={isConnected}
+              passiveMode={config.passiveMode}
+              writeBusyEntryId={modbusWriteBusyId}
+              writeNotice={modbusWriteNotice}
+              onSelectMap={(mapId) => {
+                setActiveModbusMapId(mapId);
+                setModbusLiveValues({});
+                setModbusWriteNotice(null);
+              }}
+              onImportMap={(imported) => {
+                setModbusMaps((prev) => [imported, ...prev]);
+                setActiveModbusMapId(imported.id);
+                setModbusLiveValues({});
+                setModbusWriteNotice({
+                  ok: true,
+                  message: `Imported "${imported.name}" (${imported.entries.length} points)`,
+                });
+              }}
+              onUpdatePollInterval={(intervalMs) => {
+                setModbusMaps((prev) =>
+                  prev.map((m) =>
+                    m.id === activeModbusMap.id ? { ...m, pollIntervalMs: intervalMs } : m
+                  )
+                );
+              }}
+              onOpenConfig={() => setModbusConfigOpen(true)}
+              onTogglePolling={() => setModbusPolling((p) => !p)}
+              onPollOnce={() => void pollModbusOnce()}
+              onWriteCoil={(entry, val) => void handleModbusWriteCoil(entry, val)}
+              onWriteRegister={(entry, raw) => void handleModbusWriteRegister(entry, raw)}
+              onConnectClick={() => void handleConnectToggle()}
+            />
+          }
         />
 
         {rightPanelOpen && (
@@ -887,6 +1273,23 @@ export default function App() {
           }
           onSave={handleSavePlotProfile}
           onClose={() => setPlotConfigOpen(false)}
+        />
+      )}
+
+      {modbusConfigOpen && (
+        <ModbusConfigModal
+          map={activeModbusMap}
+          onSave={(updated, createNew) => {
+            if (createNew) {
+              setModbusMaps((prev) => [updated, ...prev]);
+              setActiveModbusMapId(updated.id);
+            } else {
+              setModbusMaps((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
+            }
+            setModbusLiveValues({});
+            setModbusConfigOpen(false);
+          }}
+          onClose={() => setModbusConfigOpen(false)}
         />
       )}
     </div>

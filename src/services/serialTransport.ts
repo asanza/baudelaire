@@ -1,4 +1,5 @@
 import type { PortDescriptor, SerialPortConfig, SimulatorProfile } from '../types/serial';
+import { GenericModbusRelaySimulator } from '../utils/modbusDeviceSimulator';
 import { computeModbusCrc16, formatHexBytes, verifyModbusCrc16 } from '../utils/serialProtocol';
 
 export interface IncomingPacket {
@@ -56,6 +57,7 @@ export class SerialTransportManager {
   private simHistory: string[] = ['status', 'sensors', 'help'];
   private simHistoryIdx = -1;
   private simBusStep = 0;
+  private modbusRelaySim = new GenericModbusRelaySimulator(1);
 
   constructor(callbacks: SerialTransportCallbacks) {
     this.callbacks = callbacks;
@@ -109,6 +111,13 @@ export class SerialTransportManager {
           manufacturer: 'Virtual RS-485 Multi-Drop (3 Nodes)',
           transport: 'simulator',
           simulatorProfile: 'rs485-modbus',
+        },
+        {
+          id: 'sim://modbus-relay',
+          label: '/dev/ttyUSB1 · 3-Phase Power Monitor (Sim)',
+          manufacturer: 'Virtual Modbus RTU Power Monitor & Relay (Node 1)',
+          transport: 'simulator',
+          simulatorProfile: 'modbus-relay',
         },
         {
           id: 'sim://vt100-shell',
@@ -268,6 +277,11 @@ export class SerialTransportManager {
     this.simProfile = profile;
     this.simLineBuffer = '';
     this.simBusStep = 0;
+
+    if (profile === 'modbus-relay') {
+      this.modbusRelaySim.resetHealthyState();
+      return;
+    }
 
     if (profile === 'rs485-modbus') {
       // Periodic multi-node RS-485 traffic so passive monitor immediately sees realistic bus frames
@@ -449,6 +463,22 @@ export class SerialTransportManager {
         });
       }, 15);
       this.simTimers.push(t);
+      return;
+    }
+
+    if (this.simProfile === 'modbus-relay') {
+      const reply = this.modbusRelaySim.handleRequest(bytes);
+      if (reply) {
+        const t = window.setTimeout(() => {
+          if (this.activeKind !== 'simulator' || this.simProfile !== 'modbus-relay') return;
+          this.callbacks.onData({
+            bytes: reply,
+            direction: 'RX',
+            busNode: 'Power Monitor (Node 0x01)',
+          });
+        }, 16);
+        this.simTimers.push(t);
+      }
       return;
     }
 

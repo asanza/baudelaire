@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   ArrowDown,
+  Binary,
   BookmarkPlus,
   Clock,
   Download,
@@ -21,10 +22,12 @@ import type {
 import type { VtScreenState } from '../utils/vt100Engine';
 import { keyEventToVtBytes } from '../utils/vt100Engine';
 import {
+  buildRawTerminalLines,
   computeModbusCrc16,
   encodeAsciiWithLineEnding,
   formatAsciiPrintable,
   formatHexBytes,
+  formatRawAsciiString,
   formatTimestamp,
   parseHexInput,
 } from '../utils/serialProtocol';
@@ -49,6 +52,7 @@ interface TerminalViewportProps {
   onConnectClick: () => void;
   onReturnToLive: () => void;
   plotterNode?: ReactNode;
+  modbusNode?: ReactNode;
 }
 
 const DIRECTION_STYLES: Record<FrameDirection, string> = {
@@ -78,11 +82,15 @@ export function TerminalViewport({
   onConnectClick,
   onReturnToLive,
   plotterNode,
+  modbusNode,
 }: TerminalViewportProps) {
   const [directionFilter, setDirectionFilter] = useState<'ALL' | 'RX' | 'TX' | 'BUS'>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedFrame, setSelectedFrame] = useState<SerialFrame | null>(null);
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
+
+  // Raw Terminal display state
+  const [rawShowHex, setRawShowHex] = useState(false);
 
   // Composer state
   const [composerFormat, setComposerFormat] = useState<'hex' | 'ascii'>('hex');
@@ -96,6 +104,7 @@ export function TerminalViewport({
   const [vtFocused, setVtFocused] = useState(false);
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const rawScrollContainerRef = useRef<HTMLDivElement | null>(null);
   const vtContainerRef = useRef<HTMLDivElement | null>(null);
   const exportMenuRef = useRef<HTMLDivElement | null>(null);
 
@@ -124,12 +133,33 @@ export function TerminalViewport({
     });
   }, [frames, directionFilter, searchQuery]);
 
+  const rawLines = useMemo(() => {
+    const lines = buildRawTerminalLines(frames, directionFilter);
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return lines;
+    return lines.filter((line) => {
+      if (line.direction === 'SYS') {
+        return (line.sysText ?? '').toLowerCase().includes(q);
+      }
+      const ascii = formatRawAsciiString(line.bytes).toLowerCase();
+      const hex = formatHexBytes(line.bytes).toLowerCase();
+      return ascii.includes(q) || hex.includes(q);
+    });
+  }, [frames, directionFilter, searchQuery]);
+
   // Auto-scroll effect for packet monitor
   useEffect(() => {
     if (autoScroll && viewMode === 'packet' && scrollContainerRef.current) {
       scrollContainerRef.current.scrollTop = scrollContainerRef.current.scrollHeight;
     }
   }, [filteredFrames, autoScroll, viewMode]);
+
+  // Auto-scroll effect for raw terminal
+  useEffect(() => {
+    if (autoScroll && viewMode === 'raw' && rawScrollContainerRef.current) {
+      rawScrollContainerRef.current.scrollTop = rawScrollContainerRef.current.scrollHeight;
+    }
+  }, [rawLines, autoScroll, viewMode, rawShowHex]);
 
   // Auto-scroll effect for VT100 terminal
   useEffect(() => {
@@ -235,8 +265,19 @@ export function TerminalViewport({
   const scrollToBottom = () => {
     if (viewMode === 'packet' && scrollContainerRef.current) {
       scrollContainerRef.current.scrollTop = scrollContainerRef.current.scrollHeight;
+    } else if (viewMode === 'raw' && rawScrollContainerRef.current) {
+      rawScrollContainerRef.current.scrollTop = rawScrollContainerRef.current.scrollHeight;
     } else if (viewMode === 'vt100' && vtContainerRef.current) {
       vtContainerRef.current.scrollTop = vtContainerRef.current.scrollHeight;
+    }
+  };
+
+  const handleSelectMode = (mode: TerminalViewMode) => {
+    onSetViewMode(mode);
+    if (mode === 'raw' && composerFormat === 'hex' && composerText === '01 03 00 00 00 02') {
+      setComposerFormat('ascii');
+      setComposerText('');
+      setComposerError(null);
     }
   };
 
@@ -249,7 +290,7 @@ export function TerminalViewport({
           <div className="inline-flex items-center p-0.5 rounded-lg bg-slate-200/70 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700/80">
             <button
               type="button"
-              onClick={() => onSetViewMode('packet')}
+              onClick={() => handleSelectMode('packet')}
               className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 viewMode === 'packet'
                   ? 'bg-white dark:bg-[#161E2E] text-slate-900 dark:text-slate-100 shadow-xs'
@@ -260,7 +301,18 @@ export function TerminalViewport({
             </button>
             <button
               type="button"
-              onClick={() => onSetViewMode('vt100')}
+              onClick={() => handleSelectMode('raw')}
+              className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                viewMode === 'raw'
+                  ? 'bg-white dark:bg-[#161E2E] text-slate-900 dark:text-slate-100 shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+              }`}
+            >
+              Raw Terminal
+            </button>
+            <button
+              type="button"
+              onClick={() => handleSelectMode('vt100')}
               className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 viewMode === 'vt100'
                   ? 'bg-white dark:bg-[#161E2E] text-slate-900 dark:text-slate-100 shadow-xs'
@@ -271,7 +323,7 @@ export function TerminalViewport({
             </button>
             <button
               type="button"
-              onClick={() => onSetViewMode('plotter')}
+              onClick={() => handleSelectMode('plotter')}
               className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 viewMode === 'plotter'
                   ? 'bg-white dark:bg-[#161E2E] text-slate-900 dark:text-slate-100 shadow-xs'
@@ -280,10 +332,38 @@ export function TerminalViewport({
             >
               Plotter
             </button>
+            <button
+              type="button"
+              onClick={() => handleSelectMode('modbus')}
+              className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                viewMode === 'modbus'
+                  ? 'bg-white dark:bg-[#161E2E] text-slate-900 dark:text-slate-100 shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+              }`}
+            >
+              Modbus
+            </button>
           </div>
 
-          {viewMode !== 'plotter' && (
+          {viewMode !== 'plotter' && viewMode !== 'modbus' && (
             <>
+              {viewMode === 'raw' && (
+                <button
+                  type="button"
+                  onClick={() => setRawShowHex((prev) => !prev)}
+                  aria-pressed={rawShowHex}
+                  title="Toggle between raw ASCII text and hexadecimal byte display"
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    rawShowHex
+                      ? 'border-sky-500/50 bg-sky-50 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300'
+                      : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131A27] text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                  }`}
+                >
+                  <Binary className="w-3.5 h-3.5" />
+                  Show as Hex
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={onToggleTimestamps}
@@ -316,9 +396,9 @@ export function TerminalViewport({
         </div>
 
         {/* Right: Filter + Save / Export / Clear */}
-        {viewMode !== 'plotter' && (
+        {viewMode !== 'plotter' && viewMode !== 'modbus' && (
           <div className="flex items-center gap-2">
-            {viewMode === 'packet' && (
+            {(viewMode === 'packet' || viewMode === 'raw') && (
               <div className="relative">
                 <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
@@ -412,9 +492,9 @@ export function TerminalViewport({
       </div>
 
       {/* Sub-bar when viewing an archived session or direction filters */}
-      {viewMode !== 'plotter' && (loadedSessionName || viewMode === 'packet' || viewMode === 'vt100') && (
+      {viewMode !== 'plotter' && viewMode !== 'modbus' && (
         <div className="px-4 py-1.5 border-b border-slate-200 dark:border-slate-800/80 bg-white dark:bg-[#0B0F17] flex items-center justify-between gap-4 text-xs">
-          {viewMode === 'packet' ? (
+          {viewMode === 'packet' || viewMode === 'raw' ? (
             <div className="flex items-center gap-1">
               {(['ALL', 'RX', 'TX', 'BUS'] as const).map((dir) => (
                 <button
@@ -427,9 +507,14 @@ export function TerminalViewport({
                       : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
                   }`}
                 >
-                  {dir === 'ALL' ? 'All Frames' : dir}
+                  {dir === 'ALL' ? (viewMode === 'raw' ? 'All Stream' : 'All Frames') : dir}
                 </button>
               ))}
+              {viewMode === 'raw' && (
+                <span className="ml-2 text-[11px] text-slate-400 dark:text-slate-500 hidden sm:inline">
+                  {rawShowHex ? 'Displaying raw hexadecimal bytes' : 'Displaying raw ASCII strings'}
+                </span>
+              )}
             </div>
           ) : (
             <div className="text-[11px] text-slate-500 dark:text-slate-400">
@@ -452,7 +537,9 @@ export function TerminalViewport({
                 </button>
               </div>
             )}
-            <span>{filteredFrames.length} frames</span>
+            <span>
+              {viewMode === 'raw' ? `${rawLines.length} lines` : `${filteredFrames.length} frames`}
+            </span>
           </div>
         </div>
       )}
@@ -461,6 +548,8 @@ export function TerminalViewport({
       <div className="flex-1 min-h-0 relative flex flex-col">
         {viewMode === 'plotter' ? (
           plotterNode
+        ) : viewMode === 'modbus' ? (
+          modbusNode
         ) : viewMode === 'packet' ? (
           <div
             ref={scrollContainerRef}
@@ -556,6 +645,84 @@ export function TerminalViewport({
               })
             )}
           </div>
+        ) : viewMode === 'raw' ? (
+          /* Raw Serial Terminal Stream (ASCII or Hex) */
+          <div
+            ref={rawScrollContainerRef}
+            className="flex-1 overflow-y-auto bg-white dark:bg-[#090D14] text-slate-900 dark:text-slate-100 px-4 py-3 font-mono text-[13px] leading-[1.55] select-text"
+          >
+            {rawLines.length === 0 ? (
+              <div className="h-full flex flex-col items-center justify-center p-8 text-center">
+                <TerminalIcon className="w-8 h-8 text-slate-300 dark:text-slate-700 mb-3" />
+                <p className="text-sm font-medium text-slate-700 dark:text-slate-200 font-sans">
+                  {frames.length === 0 ? 'Serial terminal buffer is empty' : 'No output matches current filter'}
+                </p>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 max-w-md font-sans">
+                  {isConnected
+                    ? 'Listening for serial stream. Raw ASCII strings appear line by line — toggle Show as Hex in the toolbar anytime.'
+                    : 'Connect to a serial port to stream raw ASCII or hexadecimal output.'}
+                </p>
+                {!isConnected && frames.length === 0 && (
+                  <button
+                    type="button"
+                    onClick={onConnectClick}
+                    className="mt-4 px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold font-sans cursor-pointer"
+                  >
+                    Connect Port
+                  </button>
+                )}
+              </div>
+            ) : (
+              rawLines.map((line) => {
+                if (line.direction === 'SYS') {
+                  return (
+                    <div
+                      key={line.id}
+                      className="flex items-baseline gap-3 py-0.5 text-[11px] text-slate-400 dark:text-slate-500 italic"
+                    >
+                      {showTimestamps && (
+                        <span className="shrink-0 tabular-nums select-none">
+                          {formatTimestamp(line.timestamp)}
+                        </span>
+                      )}
+                      <span className="font-sans">{line.sysText}</span>
+                    </div>
+                  );
+                }
+
+                const content = rawShowHex
+                  ? formatHexBytes(line.bytes)
+                  : formatRawAsciiString(line.bytes);
+
+                return (
+                  <div
+                    key={line.id}
+                    className="flex items-baseline gap-2.5 py-0.5 hover:bg-slate-50 dark:hover:bg-white/[0.03] rounded px-1 -mx-1"
+                  >
+                    {showTimestamps && (
+                      <span className="shrink-0 text-[11px] text-slate-400 dark:text-slate-500 tabular-nums select-none">
+                        {formatTimestamp(line.timestamp)}
+                      </span>
+                    )}
+                    <span
+                      className={`w-7 shrink-0 text-[11px] font-semibold select-none ${DIRECTION_STYLES[line.direction]}`}
+                    >
+                      {line.direction}
+                    </span>
+                    <span
+                      className={`flex-1 min-w-0 break-all ${
+                        rawShowHex
+                          ? 'tabular-nums text-slate-800 dark:text-slate-200'
+                          : 'whitespace-pre-wrap text-slate-900 dark:text-slate-100'
+                      }`}
+                    >
+                      {content.length > 0 ? content : '\u00A0'}
+                    </span>
+                  </div>
+                );
+              })
+            )}
+          </div>
         ) : (
           /* VT100 / ANSI Terminal Screen */
           <div
@@ -618,7 +785,7 @@ export function TerminalViewport({
         )}
 
         {/* Resume auto-scroll floating button when paused */}
-        {viewMode !== 'plotter' && !autoScroll && (
+        {viewMode !== 'plotter' && viewMode !== 'modbus' && !autoScroll && (
           <button
             type="button"
             onClick={scrollToBottom}
@@ -675,8 +842,8 @@ export function TerminalViewport({
         </div>
       )}
 
-      {/* Command Composer Dock (Hex & Packet Monitor mode only) */}
-      {viewMode === 'packet' && (
+      {/* Command Composer Dock (Hex & Packet Monitor and Raw Terminal modes) */}
+      {(viewMode === 'packet' || viewMode === 'raw') && (
         <div className="border-t border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-[#0E131E] p-3 space-y-2">
           {passiveMode ? (
             <div className="flex items-center justify-between gap-3 rounded-lg border border-amber-500/40 bg-amber-50/80 dark:bg-amber-950/25 px-3.5 py-2.5 text-xs">
