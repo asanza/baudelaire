@@ -220,6 +220,7 @@ export default function App() {
   const activeModbusMapRef = useRef(activeModbusMap);
   const modbusQueueRef = useRef<Promise<void>>(Promise.resolve());
   const passiveModbusQueryRef = useRef<PassiveModbusMasterQuery | null>(null);
+  const auditStormMuteRef = useRef(false);
 
   useEffect(() => {
     isConnectedRef.current = isConnected;
@@ -297,12 +298,14 @@ export default function App() {
         deltaMs,
       };
 
-      framesRef.current = [...framesRef.current.slice(-1499), frame];
-      setFrames(framesRef.current);
+      if (!auditStormMuteRef.current || frame.direction === 'SYS') {
+        framesRef.current = [...framesRef.current.slice(-1499), frame];
+        setFrames(framesRef.current);
 
-      if (frame.direction !== 'SYS') {
-        vtRef.current.writeBytes(frame.bytes);
-        setVtScreen(vtRef.current.getSnapshot());
+        if (frame.direction !== 'SYS') {
+          vtRef.current.writeBytes(frame.bytes);
+          setVtScreen(vtRef.current.getSnapshot());
+        }
       }
 
       if ((frame.direction === 'RX' || frame.direction === 'BUS') && plotFramerRef.current) {
@@ -542,8 +545,10 @@ export default function App() {
         text: formatAsciiPrintable(bytes),
         decodedHint: decodeProtocolHint(bytes),
       };
-      framesRef.current = [...framesRef.current.slice(-1499), frame];
-      setFrames(framesRef.current);
+      if (!auditStormMuteRef.current) {
+        framesRef.current = [...framesRef.current.slice(-1499), frame];
+        setFrames(framesRef.current);
+      }
       for (const listener of frameListenersRef.current) {
         listener(frame);
       }
@@ -909,8 +914,16 @@ export default function App() {
   };
 
   const awaitRawModbusReply = useCallback(
-    (timeoutMs: number, isCompleteFrame: (acc: number[]) => boolean): Promise<number[] | null> => {
+    (
+      timeoutMs: number,
+      isCompleteFrame: (acc: number[]) => boolean,
+      signal?: AbortSignal
+    ): Promise<number[] | null> => {
       return new Promise((resolve) => {
+        if (signal?.aborted) {
+          resolve(null);
+          return;
+        }
         const buffer: number[] = [];
         let settled = false;
         let timer = 0;
@@ -920,8 +933,11 @@ export default function App() {
           settled = true;
           window.clearTimeout(timer);
           frameListenersRef.current.delete(onFrame);
+          signal?.removeEventListener('abort', onAbort);
           resolve(res);
         };
+
+        const onAbort = () => finish(null);
 
         const onFrame = (frame: SerialFrame) => {
           if (frame.direction !== 'RX' && frame.direction !== 'BUS') return;
@@ -931,8 +947,9 @@ export default function App() {
           }
         };
 
+        signal?.addEventListener('abort', onAbort);
         frameListenersRef.current.add(onFrame);
-        timer = window.setTimeout(() => finish(null), Math.max(80, timeoutMs));
+        timer = window.setTimeout(() => finish(null), Math.max(60, timeoutMs));
       });
     },
     []
@@ -949,7 +966,12 @@ export default function App() {
     setAuditRunning(true);
     setAuditError(null);
     setAuditReport(null);
-    setAuditProgress({ completed: 0, total: 9, currentName: 'Initializing active probes...' });
+    setAuditProgress({
+      completed: 0,
+      total: 12,
+      currentName: 'Initializing active probes...',
+      framesSent: 0,
+    });
 
     const portLabel = selectedPort?.label || config.portPath;
     const serialParams = `${config.baudRate} ${config.dataBits}${config.parity[0].toUpperCase()}${config.stopBits}`;
@@ -960,13 +982,23 @@ export default function App() {
           map: activeModbusMapRef.current,
           portLabel,
           serialParams,
+          serialConfig: config,
           transport: {
             sendBytes: sendBytesToPort,
-            awaitRawReply: awaitRawModbusReply,
+            awaitRawReply: (t, check) => awaitRawModbusReply(t, check, controller.signal),
             isAborted: () => controller.signal.aborted || !isConnectedRef.current,
+            setStormMute: (muted) => {
+              auditStormMuteRef.current = muted;
+            },
+            logSystemEvent: (message) =>
+              appendFrame({
+                direction: 'SYS',
+                bytes: [],
+                text: message,
+              }),
           },
-          onProgress: (completed, total, currentName) => {
-            setAuditProgress({ completed, total, currentName });
+          onProgress: (p) => {
+            setAuditProgress(p);
           },
         });
         if (!controller.signal.aborted) {
@@ -978,6 +1010,7 @@ export default function App() {
     } catch (err) {
       setAuditError(err instanceof Error ? err.message : 'Security audit failed.');
     } finally {
+      auditStormMuteRef.current = false;
       setAuditRunning(false);
       setAuditProgress(null);
     }
@@ -1298,6 +1331,7 @@ export default function App() {
               onWriteCoil={(entry, val) => void handleModbusWriteCoil(entry, val)}
               onWriteRegister={(entry, raw) => void handleModbusWriteRegister(entry, raw)}
               onConnectClick={() => void handleConnectToggle()}
+              serialConfig={config}
               auditRunning={auditRunning}
               auditProgress={auditProgress}
               auditReport={auditReport}

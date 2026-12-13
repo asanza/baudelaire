@@ -97,9 +97,13 @@ export function exportIec62443PdfReport(report: Iec62443AuditReport): void {
   doc.text('SL-1 Active Read/Write Suite', leftColX + 35, y + 21);
 
   doc.text(String(report.slaveId), rightColX + 32, y + 7);
-  doc.text(`${report.serialParams} (${report.mappedPointsCount} mapped pts)`, rightColX + 32, y + 14);
   doc.text(
-    `${report.summary.passed} Pass · ${report.summary.failed} Fail · ${report.summary.warnings} Warn · ${report.summary.manual} Manual`,
+    `${report.serialParams} (${report.mappedPointsCount} pts · ${report.totalFramesSent} frames)`,
+    rightColX + 32,
+    y + 14
+  );
+  doc.text(
+    `${report.summary.passed} Pass · ${report.summary.failed} Fail · ${report.summary.warnings} Warn · ${(report.durationMs / 1000).toFixed(1)}s`,
     rightColX + 32,
     y + 21
   );
@@ -154,7 +158,11 @@ export function exportIec62443PdfReport(report: Iec62443AuditReport): void {
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(7.5);
     doc.setTextColor(100, 116, 139);
-    doc.text(`${item.frTitle}  |  Target: ${item.probeTarget}  |  ${item.durationMs}ms`, margin + 4, y + 11.5);
+    doc.text(
+      `${item.frTitle}  |  Target: ${item.probeTarget}  |  ${item.framesSent} frames  |  ${item.durationMs}ms`,
+      margin + 4,
+      y + 11.5
+    );
 
     let cy = y + 16;
     doc.setFontSize(8.2);

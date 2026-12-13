@@ -479,13 +479,14 @@ export class SerialTransportManager {
       const reply = this.modbusRelaySim.handleRequest(bytes);
       if (reply) {
         const t = window.setTimeout(() => {
+          this.simTimers = this.simTimers.filter((id) => id !== t);
           if (this.activeKind !== 'simulator' || this.simProfile !== 'modbus-relay') return;
           this.callbacks.onData({
             bytes: reply,
             direction: 'RX',
             busNode: 'Power Monitor (Node 0x01)',
           });
-        }, 16);
+        }, 12);
         this.simTimers.push(t);
       }
       return;

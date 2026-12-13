@@ -1,6 +1,8 @@
+import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  Clock,
   FileDown,
   Lock,
   Printer,
@@ -15,16 +17,18 @@ import type {
   SecurityCheckStatus,
   SimulatorSecurityProfile,
 } from '../types/modbusSecurity';
+import type { SerialPortConfig } from '../types/serial';
+import {
+  type AuditRunProgress,
+  estimateIec62443AuditPlan,
+} from '../utils/modbusSecurityEngine';
 import { exportIec62443PdfReport } from '../utils/modbusSecurityPdf';
 
-export interface AuditProgressState {
-  completed: number;
-  total: number;
-  currentName: string;
-}
+export type AuditProgressState = AuditRunProgress;
 
 interface ModbusSecurityAuditViewProps {
   activeMap: ModbusRegisterMap;
+  serialConfig: Pick<SerialPortConfig, 'baudRate' | 'dataBits' | 'parity' | 'stopBits'>;
   isConnected: boolean;
   passiveMode: boolean;
   isRunning: boolean;
@@ -54,8 +58,16 @@ function StatusIcon({ status }: { status: SecurityCheckStatus }) {
   return <Lock className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0" />;
 }
 
+function formatDurationSec(totalSec: number): string {
+  if (totalSec < 60) return `~${totalSec}s`;
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return secs > 0 ? `~${mins}m ${secs}s` : `~${mins}m`;
+}
+
 export function ModbusSecurityAuditView({
   activeMap,
+  serialConfig,
   isConnected,
   passiveMode,
   isRunning,
@@ -69,6 +81,25 @@ export function ModbusSecurityAuditView({
   onAbortAudit,
   onConnectClick,
 }: ModbusSecurityAuditViewProps) {
+  const [elapsedSec, setElapsedSec] = useState(0);
+
+  useEffect(() => {
+    if (!isRunning) {
+      setElapsedSec(0);
+      return;
+    }
+    const started = Date.now();
+    const timer = window.setInterval(() => {
+      setElapsedSec((Date.now() - started) / 1000);
+    }, 250);
+    return () => window.clearInterval(timer);
+  }, [isRunning]);
+
+  const estimate = useMemo(
+    () => estimateIec62443AuditPlan(activeMap, serialConfig),
+    [activeMap, serialConfig]
+  );
+
   const verdictMeta =
     report?.overallVerdict === 'PASS'
       ? {
@@ -102,16 +133,19 @@ export function ModbusSecurityAuditView({
             <div className="flex items-center gap-2">
               <ShieldCheck className="w-4 h-4 text-sky-600 dark:text-sky-400" />
               <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                IEC 62443-4-2 SL-1 Active Security Assessment
+                IEC 62443-4-2 SL-1 Active Security & Robustness Suite
               </h2>
             </div>
-            <p className="text-xs text-slate-500 dark:text-slate-400 max-w-2xl">
-              Executes active read, malformed-PDU, bounds, read-only enforcement, authorization
-              write/restore, broadcast, and burst resilience tests against{' '}
+            <p className="text-xs text-slate-500 dark:text-slate-400 max-w-3xl">
+              Runs {estimate.totalSteps} checks (~{estimate.totalFramesEstimated} frames) against{' '}
               <span className="font-medium text-slate-700 dark:text-slate-200">
                 {activeMap.name}
               </span>{' '}
-              (Slave {activeMap.slaveId} · {activeMap.entries.length} mapped points).
+              (Slave {activeMap.slaveId} · {activeMap.entries.length} mapped points ·{' '}
+              {serialConfig.baudRate} bps, T3.5 ≈ {estimate.t35Ms} ms): multi-vector CRC corruption,
+              full FC 0x07–0x7F sweep, 259B oversized ADUs, baud-aware &lt;3.5T collisions, full RO
+              write protection, RW bounds restore, auth/broadcast, Slave ID isolation, 120-frame
+              mutation fuzzer, and a 250-frame storm.
             </p>
           </div>
 
@@ -171,11 +205,36 @@ export function ModbusSecurityAuditView({
           </div>
         </div>
 
+        {/* Advance Duration Estimate (explicit warning banner if > 60s) */}
+        <div
+          className={`flex flex-wrap items-center justify-between gap-2 text-[11px] rounded-md border px-3 py-2 ${
+            estimate.exceeds60sWarning
+              ? 'border-sky-500/35 bg-sky-50/70 dark:bg-sky-950/25 text-sky-900 dark:text-sky-200'
+              : 'border-slate-200 dark:border-slate-800 bg-white/70 dark:bg-[#131A27]/70 text-slate-600 dark:text-slate-300'
+          }`}
+        >
+          <div className="flex items-center gap-2">
+            <Clock className="w-3.5 h-3.5 shrink-0 text-sky-600 dark:text-sky-400" />
+            <span>
+              <span className="font-semibold">Estimated Duration:</span>{' '}
+              {formatDurationSec(estimate.typicalSeconds)} typical
+              {estimate.worstCaseSeconds > estimate.typicalSeconds + 3
+                ? ` · up to ${formatDurationSec(estimate.worstCaseSeconds)} if device silently drops unsupported probes`
+                : ''}
+              {estimate.exceeds60sWarning &&
+                ' (> 60s upper bound). The UI stays responsive and you can abort at any time.'}
+            </span>
+          </div>
+          <span className="font-mono text-slate-500 dark:text-slate-400">
+            ~{estimate.totalFramesEstimated} frames total
+          </span>
+        </div>
+
         {/* Active Write Notice + Connection Warnings */}
         <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] rounded-md border border-amber-500/30 bg-amber-50/70 dark:bg-amber-950/25 px-3 py-2 text-amber-800 dark:text-amber-300">
           <span>
-            Active Write Mode: Sends live Modbus RTU read/write/restore probes, malformed PDUs, and
-            a 12-frame burst test. Ensure the target equipment is in a safe bench/commissioning state.
+            Active Write Mode: Sends live Modbus RTU read/write/restore probes, oversized/malformed
+            ADUs, mutation fuzzing, and a 250-frame storm. Run only on bench/commissioning targets.
           </span>
           {!isConnected && (
             <button
@@ -203,17 +262,18 @@ export function ModbusSecurityAuditView({
 
         {isRunning && progress && (
           <div className="space-y-1.5 pt-1">
-            <div className="flex items-center justify-between text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
               <span className="font-medium text-slate-700 dark:text-slate-200">
                 Running: {progress.currentName}
               </span>
               <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                {progress.completed} / {progress.total} ({progressPct}%)
+                Step {progress.completed}/{progress.total} ({progressPct}%) · {progress.framesSent}{' '}
+                frames · {elapsedSec.toFixed(1)}s elapsed
               </span>
             </div>
             <div className="h-2 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
               <div
-                className="h-full bg-sky-600 transition-all duration-200"
+                className="h-full bg-sky-600 transition-all duration-150"
                 style={{ width: `${progressPct}%` }}
               />
             </div>
@@ -240,7 +300,9 @@ export function ModbusSecurityAuditView({
         <div className="space-y-4">
           <div className="no-print flex items-center justify-between gap-3">
             <div className="text-xs text-slate-500 dark:text-slate-400 font-mono">
-              Report {report.reportId} · {new Date(report.generatedAt).toLocaleString()}
+              Report {report.reportId} · {report.totalFramesSent} frames in{' '}
+              {(report.durationMs / 1000).toFixed(1)}s ·{' '}
+              {new Date(report.generatedAt).toLocaleString()}
             </div>
             <div className="flex items-center gap-2">
               <button
@@ -276,7 +338,9 @@ export function ModbusSecurityAuditView({
                   {report.deviceName}
                 </h3>
                 <div className="text-xs text-slate-500 dark:text-slate-400 mt-1 font-mono">
-                  Report ID: {report.reportId} · Generated: {new Date(report.generatedAt).toLocaleString()}
+                  Report ID: {report.reportId} · {report.totalFramesSent} frames in{' '}
+                  {(report.durationMs / 1000).toFixed(1)}s ·{' '}
+                  {new Date(report.generatedAt).toLocaleString()}
                 </div>
               </div>
 
@@ -315,7 +379,7 @@ export function ModbusSecurityAuditView({
                 <div className="text-xs font-bold tracking-wide">{verdictMeta.title}</div>
                 <div className="text-[11px] opacity-90 mt-0.5">
                   Port: {report.portLabel} · {report.serialParams} · Slave ID {report.slaveId} ·{' '}
-                  {report.mappedPointsCount} register/coil points audited
+                  {report.mappedPointsCount} register/coil points · {report.totalFramesSent} frames
                 </div>
               </div>
             </div>
@@ -344,7 +408,7 @@ export function ModbusSecurityAuditView({
                       </div>
                       <div className="flex items-center gap-2">
                         <span className="text-[11px] font-mono text-slate-400 tabular-nums">
-                          {item.durationMs} ms
+                          {item.framesSent} frames · {item.durationMs} ms
                         </span>
                         <span
                           className={`px-2 py-0.5 rounded border text-[10px] font-bold font-mono ${STATUS_BADGE[item.status]}`}

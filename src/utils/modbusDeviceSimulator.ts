@@ -94,7 +94,7 @@ export class GenericModbusRelaySimulator {
   }
 
   public handleRequest(bytes: number[]): number[] | null {
-    if (bytes.length < 8 || !verifyModbusCrc16(bytes)) return null;
+    if (bytes.length < 8 || bytes.length > 256 || !verifyModbusCrc16(bytes)) return null;
     if (bytes[0] !== this.slaveId) return null;
 
     const fc = bytes[1];

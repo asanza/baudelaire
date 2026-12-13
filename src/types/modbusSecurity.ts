@@ -13,6 +13,7 @@ export interface SecurityTestCaseResult {
   description: string;
   status: SecurityCheckStatus;
   durationMs: number;
+  framesSent: number;
   probeTarget: string;
   txHex?: string;
   rxHex?: string;
@@ -26,9 +27,20 @@ export interface Iec62443OutOfScopeItem {
   reason: string;
 }
 
+export interface AuditDurationEstimate {
+  totalSteps: number;
+  totalFramesEstimated: number;
+  typicalSeconds: number;
+  worstCaseSeconds: number;
+  t35Ms: number;
+  exceeds60sWarning: boolean;
+}
+
 export interface Iec62443AuditReport {
   reportId: string;
   generatedAt: number;
+  durationMs: number;
+  totalFramesSent: number;
   standard: 'IEC 62443-4-2 (SL-1)';
   deviceName: string;
   mapId: string;

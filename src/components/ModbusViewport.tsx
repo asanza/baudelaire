@@ -19,6 +19,7 @@ import type {
   ModbusRegisterMap,
 } from '../types/modbus';
 import type { Iec62443AuditReport, SimulatorSecurityProfile } from '../types/modbusSecurity';
+import type { SerialPortConfig } from '../types/serial';
 import {
   formatModbusAddressHex,
   planModbusPollBatches,
@@ -48,6 +49,7 @@ interface ModbusViewportProps {
   onWriteCoil: (entry: ModbusRegisterEntry, value: boolean) => void;
   onWriteRegister: (entry: ModbusRegisterEntry, rawInput: string) => void;
   onConnectClick: () => void;
+  serialConfig: Pick<SerialPortConfig, 'baudRate' | 'dataBits' | 'parity' | 'stopBits'>;
   auditRunning: boolean;
   auditProgress: AuditProgressState | null;
   auditReport: Iec62443AuditReport | null;
@@ -92,6 +94,7 @@ export function ModbusViewport({
   onWriteCoil,
   onWriteRegister,
   onConnectClick,
+  serialConfig,
   auditRunning,
   auditProgress,
   auditReport,
@@ -316,6 +319,7 @@ export function ModbusViewport({
       {subView === 'audit' ? (
         <ModbusSecurityAuditView
           activeMap={activeMap}
+          serialConfig={serialConfig}
           isConnected={isConnected}
           passiveMode={passiveMode}
           isRunning={auditRunning}
