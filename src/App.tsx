@@ -968,7 +968,7 @@ export default function App() {
     setAuditReport(null);
     setAuditProgress({
       completed: 0,
-      total: 12,
+      total: 15,
       currentName: 'Initializing active probes...',
       framesSent: 0,
     });

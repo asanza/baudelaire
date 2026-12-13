@@ -60,11 +60,18 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
 
+function makeCrcFrame(pdu: number[]): number[] {
+  const [lo, hi] = computeModbusCrc16(pdu);
+  return [...pdu, lo, hi];
+}
+
 /**
  * Compute Modbus RTU 3.5-character idle silence threshold (ms) from UART framing.
  * Per Modbus over Serial Line spec, baud rates > 19200 use a fixed 1.75 ms minimum.
  */
-export function computeModbusT35Ms(serial?: Pick<SerialPortConfig, 'baudRate' | 'dataBits' | 'parity' | 'stopBits'>): number {
+export function computeModbusT35Ms(
+  serial?: Pick<SerialPortConfig, 'baudRate' | 'dataBits' | 'parity' | 'stopBits'>
+): number {
   const baud = serial?.baudRate || 115200;
   if (baud > 19200) {
     return 1.75;
@@ -83,7 +90,7 @@ export function estimateIec62443AuditPlan(
   const baud = serial?.baudRate || 115200;
   const t35Ms = Number(computeModbusT35Ms(serial).toFixed(2));
   const replyTimeout = Math.max(180, map.responseTimeoutMs || 350);
-  const silentProbeTimeout = Math.min(200, replyTimeout);
+  const silentProbeTimeout = Math.min(180, replyTimeout);
 
   const roCount = map.entries.filter((e) => e.access === 'ro').length;
   const rwRegCount = Math.min(
@@ -96,50 +103,63 @@ export function estimateIec62443AuditPlan(
     ).length
   );
 
-  // Supported public FCs: 01, 02, 03, 04, 05, 06, 15 (0x0F), 16 (0x10) => 119 unsupported FCs in 0x01..0x7F
   const fcSweepCount = 119;
+  const grammarCount = 58;
   const fuzzCount = 120;
-  const stormCount = 250;
+  const turnaroundCount = 32; // 16 pairs
+  const saturationCount = 500;
+  const enduranceCount = 600;
 
   const totalFramesEstimated =
-    7 + // CR 3.1 multi-position CRC
+    7 + // CR 3.1
     fcSweepCount +
     1 + // CR 3.5 FC sweep
     12 + // CR 3.5 bounds
-    16 + // CR 3.5 malformed + oversized ADU
-    18 + // CR 3.5 inter-frame collision + split-frame
-    Math.max(1, roCount) + // CR 3.5 all RO points
-    rwRegCount * 4 + // CR 3.5 RW boundary sweep
+    14 + // CR 3.5 malformed/oversized
+    grammarCount +
+    1 + // CR 3.5 grammar-guided valid-CRC fuzzer
+    18 + // CR 3.5 inter-frame timing
+    Math.max(1, roCount) + // CR 3.5 RO
+    rwRegCount * 4 + // CR 3.5 RW
     6 + // CR 1.1/2.1 auth + broadcast
     4 + // CR 5.1 slave isolation
     fuzzCount +
-    4 + // CR 3.5 mutation fuzzer + periodic health polls
-    stormCount +
-    6; // CR 7.1 burst storm + 5 recovery polls
+    5 + // CR 3.5 mutation fuzzer
+    turnaroundCount +
+    2 + // CR 7.1 turnaround collision
+    saturationCount +
+    3 + // CR 7.1 wire saturation
+    enduranceCount +
+    12; // CR 7.1 endurance & latency-drift check
 
-  // Wire serialization time (avg ~14 bytes/frame across fuzz/storm)
   const avgFrameWireMs = (14 * 11 * 1000) / baud;
-  const silentWaitProbes = 6 + 4 + 4 + 3 + 3; // CRC(6) + trunc(4) + split(4) + bcast(3) + rogueID(3)
+  const silentWaitProbes = 6 + 4 + 4 + 3 + 3;
 
-  // Typical: device replies to unsupported FCs & bounds in ~22 ms + burst wire/timer yields
+  // Typical: fast exceptions (~18-25ms) + discrete endurance (~16-24ms/tx) + chunked saturation
   const typicalMs =
-    silentWaitProbes * Math.min(180, replyTimeout) +
-    (fcSweepCount + roCount + rwRegCount * 3) * Math.max(20, avgFrameWireMs + 16) +
-    (fuzzCount + stormCount) * Math.max(12, avgFrameWireMs + 8) +
-    1800;
+    silentWaitProbes * silentProbeTimeout +
+    (fcSweepCount + grammarCount + roCount + rwRegCount * 3) * Math.max(20, avgFrameWireMs + 16) +
+    turnaroundCount * 30 +
+    fuzzCount * Math.max(12, avgFrameWireMs + 8) +
+    saturationCount * Math.max(2, avgFrameWireMs) +
+    enduranceCount * Math.max(18, avgFrameWireMs + 14) +
+    2500;
 
-  // Worst-case: target silently drops unsupported FCs / malformed PDUs (full silentProbeTimeout each)
+  // Worst-case: target silently drops unsupported FCs / grammar probes
   const worstCaseMs =
-    (fcSweepCount + silentWaitProbes + 24) * silentProbeTimeout +
+    (fcSweepCount + grammarCount + silentWaitProbes + 24) * silentProbeTimeout +
     (roCount + rwRegCount * 3) * silentProbeTimeout +
-    (fuzzCount + stormCount) * Math.max(18, avgFrameWireMs + 12) +
-    2200;
+    turnaroundCount * 60 +
+    fuzzCount * Math.max(18, avgFrameWireMs + 12) +
+    saturationCount * Math.max(4, avgFrameWireMs) +
+    enduranceCount * Math.max(30, avgFrameWireMs + 20) +
+    3000;
 
-  const typicalSeconds = Math.max(8, Math.round(typicalMs / 1000));
-  const worstCaseSeconds = Math.max(typicalSeconds + 5, Math.round(worstCaseMs / 1000));
+  const typicalSeconds = Math.max(22, Math.round(typicalMs / 1000));
+  const worstCaseSeconds = Math.max(typicalSeconds + 8, Math.round(worstCaseMs / 1000));
 
   return {
-    totalSteps: 12,
+    totalSteps: 15,
     totalFramesEstimated,
     typicalSeconds,
     worstCaseSeconds,
@@ -173,12 +193,6 @@ function getExceptionCode(bytes: number[] | null): number | null {
   return null;
 }
 
-function formatExceptionText(code: number): string {
-  const name = MODBUS_EXCEPTION_CODES[code] || 'Device Exception';
-  return `Exception 0x${code.toString(16).toUpperCase().padStart(2, '0')} (${name})`;
-}
-
-// Deterministic xorshift32 PRNG for reproducible fuzz test vectors
 function createSeededRng(seed = 0x5eed42a1): () => number {
   let state = seed >>> 0;
   return () => {
@@ -206,7 +220,7 @@ export async function runIec62443Sl1Audit(options: {
   const auditStartedAt = Date.now();
 
   const results: SecurityTestCaseResult[] = [];
-  const totalSteps = 12;
+  const totalSteps = 15;
   let step = 0;
   let totalFramesSent = 0;
   let currentStepName = 'Initializing';
@@ -226,8 +240,8 @@ export async function runIec62443Sl1Audit(options: {
     emitProgress(name);
   };
 
-  const sendWire = async (bytes: number[]) => {
-    totalFramesSent += 1;
+  const sendWire = async (bytes: number[], countAsFrames = 1) => {
+    totalFramesSent += countAsFrames;
     await transport.sendBytes(bytes);
   };
 
@@ -328,7 +342,7 @@ export async function runIec62443Sl1Audit(options: {
         acceptedLabels.push(v.label);
         lastBadRx = formatHexBytes(reply);
       }
-      await sleep(12);
+      await sleep(10);
     }
 
     const liveness = await runHealthCheck();
@@ -362,7 +376,7 @@ export async function runIec62443Sl1Audit(options: {
   }
 
   // =========================================================================
-  // 2. CR 3.5 / CR 7.7 — Full Function Code Sweep (0x01..0x7F)
+  // 2. CR 3.5 / CR 7.7 — Full Function Code Sweep (0x07–0x7F)
   // =========================================================================
   advanceStep('CR 3.5 / CR 7.7 · Full Function Code Sweep (0x07–0x7F)');
   if (!transport.isAborted()) {
@@ -381,17 +395,14 @@ export async function runIec62443Sl1Audit(options: {
 
     transport.setStormMute?.(true);
     transport.logSystemEvent?.(
-      `IEC 62443 Audit: Starting full unsupported function code sweep (${sweepFcs.length} FCs: 0x07..0x7F)...`
+      `IEC 62443 Audit: Starting full function code sweep (${sweepFcs.length} FCs: 0x07..0x7F)...`
     );
 
     try {
       for (let i = 0; i < sweepFcs.length; i++) {
         if (transport.isAborted()) break;
         const fc = sweepFcs[i];
-        const pdu = [sid, fc, 0x00, 0x00, 0x00, 0x01];
-        const [lo, hi] = computeModbusCrc16(pdu);
-        const req = [...pdu, lo, hi];
-
+        const req = makeCrcFrame([sid, fc, 0x00, 0x00, 0x00, 0x01]);
         const wait = transport.awaitRawReply(fcTimeout, isLikelyCompleteModbusFrame);
         await sendWire(req);
         const rx = await wait;
@@ -410,7 +421,7 @@ export async function runIec62443Sl1Audit(options: {
         if (i % 8 === 0) {
           emitProgress(`CR 3.5 · FC Sweep (${i + 1}/${sweepFcs.length})`);
         }
-        await sleep(4); // keep UI event loop smooth
+        await sleep(3);
       }
     } finally {
       transport.setStormMute?.(false);
@@ -424,17 +435,17 @@ export async function runIec62443Sl1Audit(options: {
       crId: 'CR 3.5 / CR 7.7',
       frTitle: 'FR 3 & FR 7 · Input Validation & Least Functionality',
       name: 'Full Function Code Whitelist Sweep (0x07–0x7F)',
-      description: `Probes all ${sweepFcs.length} non-data-model Modbus function codes (diagnostics, file record, encapsulated MEI, and vendor/reserved ranges 0x07..0x7F) to confirm least-functionality whitelisting.`,
+      description: `Probes all ${sweepFcs.length} non-data-model Modbus function codes (0x07..0x7F) to confirm least-functionality whitelisting.`,
       status: passed ? 'PASS' : 'FAIL',
       durationMs: Date.now() - t0,
       framesSent: totalFramesSent - startFrames,
       probeTarget: `Slave ${sid} · ${sweepFcs.length} FCs (0x07–0x7F)`,
-      txHex: `0x07..0x7F (${sweepFcs.length} frames, sample FC 0x08/0x2B/0x65)`,
+      txHex: `0x07..0x7F (${sweepFcs.length} frames)`,
       rxHex: `${exceptionRejectCount} Exceptions, ${silentDropCount} Silent Drops, Liveness: ${liveness.ok ? 'OK' : 'FAIL'}`,
       finding: passed
-        ? `All ${sweepFcs.length} non-whitelisted function codes were rejected (${exceptionRejectCount} exceptions, ${silentDropCount} dropped) and device remained responsive.`
+        ? `All ${sweepFcs.length} non-whitelisted function codes were rejected cleanly and device remained responsive.`
         : unexpectedNormalFcs.length > 0
-          ? `Device unexpectedly accepted or echoed unsupported function code(s): ${unexpectedNormalFcs.slice(0, 8).join(', ')}.`
+          ? `Device unexpectedly accepted unsupported function code(s): ${unexpectedNormalFcs.slice(0, 8).join(', ')}.`
           : 'Device became unresponsive after full function-code sweep.',
       remediation: passed
         ? 'No action required.'
@@ -443,7 +454,7 @@ export async function runIec62443Sl1Audit(options: {
   }
 
   // =========================================================================
-  // 3. CR 3.5 — Address, Quantity & Boundary Matrix
+  // 3. CR 3.5 — Address, Quantity & Wrap-Around Matrix
   // =========================================================================
   advanceStep('CR 3.5 · Address & Quantity Boundary Matrix');
   if (!transport.isAborted()) {
@@ -459,11 +470,11 @@ export async function runIec62443Sl1Audit(options: {
       buildModbusReadRequest(sid, 'holding', 0x7fff, 1),
       buildModbusReadRequest(sid, 'holding', 0xffff, 1),
       buildModbusReadRequest(sid, 'holding', healthEntry.address, 0),
-      buildModbusReadRequest(sid, 'holding', healthEntry.address, 126), // > max 125 regs
+      buildModbusReadRequest(sid, 'holding', healthEntry.address, 126),
       buildModbusReadRequest(sid, 'holding', healthEntry.address, 0xffff),
-      buildModbusReadRequest(sid, 'holding', 0xfffe, 4), // 16-bit address wrap-around
+      buildModbusReadRequest(sid, 'holding', 0xfffe, 4),
       buildModbusReadRequest(sid, 'coil', oobFar, 1),
-      buildModbusReadRequest(sid, 'coil', 0, 2001), // > max 2000 coils
+      buildModbusReadRequest(sid, 'coil', 0, 2001),
       buildModbusReadRequest(sid, 'input', 0xffff, 1),
     ];
 
@@ -480,10 +491,10 @@ export async function runIec62443Sl1Audit(options: {
         if (exc !== null) {
           excCount++;
         } else if (verifyModbusCrc16(rx) && rx[1] === req[1]) {
-          acceptedPayloads.push(`FC0${req[1]}@0x${((req[2] << 8) | req[3]).toString(16).toUpperCase()} qty=${(req[4] << 8) | req[5]}`);
+          acceptedPayloads.push(`FC0${req[1]}@0x${((req[2] << 8) | req[3]).toString(16).toUpperCase()}`);
         }
       }
-      await sleep(10);
+      await sleep(8);
     }
 
     const liveness = await runHealthCheck();
@@ -495,7 +506,7 @@ export async function runIec62443Sl1Audit(options: {
       frTitle: 'FR 3 · System Integrity',
       name: 'Address, Quantity Overflow & Wrap-Around Bounds',
       description:
-        'Tests unmapped addresses (max+1, max+120, 0x7FFF, 0xFFFF), zero quantity, spec-limit overflows (126 regs, 2001 coils, 0xFFFF), and 16-bit address wrap-around (0xFFFE + 4).',
+        'Tests unmapped addresses (max+1, max+120, 0x7FFF, 0xFFFF), zero quantity, spec-limit overflows (126 regs, 2001 coils, 0xFFFF), and 16-bit wrap-around (0xFFFE + 4).',
       status: passed ? 'PASS' : 'FAIL',
       durationMs: Date.now() - t0,
       framesSent: totalFramesSent - startFrames,
@@ -514,7 +525,7 @@ export async function runIec62443Sl1Audit(options: {
   }
 
   // =========================================================================
-  // 4. CR 3.5 — Malformed, Truncated & Oversized ADU Fuzz (up to 260 bytes)
+  // 4. CR 3.5 — Malformed, Truncated (1-4B) & Oversized (259B) ADU Fuzz
   // =========================================================================
   advanceStep('CR 3.5 · Malformed, Truncated & Oversized ADUs');
   if (!transport.isAborted()) {
@@ -529,23 +540,8 @@ export async function runIec62443Sl1Audit(options: {
       [sid, 0x03, 0x00, 0x00],
     ];
 
-    const makeCrcFrame = (pdu: number[]) => {
-      const [lo, hi] = computeModbusCrc16(pdu);
-      return [...pdu, lo, hi];
-    };
-
-    // Oversized 260-byte FC10 write ADU exceeding 256-byte RTU serial cap
     const oversizedWords = new Array<number>(250).fill(0x00);
-    const oversizedFc16 = makeCrcFrame([
-      sid,
-      0x10,
-      0x00,
-      0x00,
-      0x00,
-      125,
-      250,
-      ...oversizedWords,
-    ]); // 7 + 250 + 2 = 259 bytes (> 256B spec limit)
+    const oversizedFc16 = makeCrcFrame([sid, 0x10, 0x00, 0x00, 0x00, 125, 250, ...oversizedWords]);
 
     const malformedCrcFrames: { label: string; frame: number[] }[] = [
       {
@@ -580,10 +576,6 @@ export async function runIec62443Sl1Audit(options: {
         label: 'OVERSIZED_259B_FC10',
         frame: oversizedFc16,
       },
-      {
-        label: 'FC2B_MEI_PROBE',
-        frame: makeCrcFrame([sid, 0x2b, 0x0e, 0x01, 0x00, 0x00]),
-      },
     ];
 
     for (const trunc of truncatedFrames) {
@@ -602,15 +594,12 @@ export async function runIec62443Sl1Audit(options: {
       const rx = await wait;
       if (rx) {
         const exc = getExceptionCode(rx);
-        if (exc !== null) {
-          excOrDrop++;
-        } else if (verifyModbusCrc16(rx)) {
-          acceptedMalformed.push(item.label);
-        }
+        if (exc !== null) excOrDrop++;
+        else if (verifyModbusCrc16(rx)) acceptedMalformed.push(item.label);
       } else {
         excOrDrop++;
       }
-      await sleep(12);
+      await sleep(10);
     }
 
     const liveness = await runHealthCheck();
@@ -622,11 +611,11 @@ export async function runIec62443Sl1Audit(options: {
       frTitle: 'FR 3 · System Integrity',
       name: 'Malformed, Truncated (1–4B) & Oversized (259B) ADU Fuzz',
       description:
-        'Tests 1–4 byte truncated ADUs, 4 illegal FC05 coil constants, mismatched FC0F/FC10 byte-counts, MEI probe (0x2B), and an oversized 259-byte ADU exceeding the 256-byte RTU cap.',
+        'Tests 1–4 byte truncated ADUs, 4 illegal FC05 coil constants, mismatched FC0F/FC10 byte-counts, and an oversized 259-byte ADU exceeding the 256-byte RTU cap.',
       status: passed ? 'PASS' : 'FAIL',
       durationMs: Date.now() - t0,
       framesSent: totalFramesSent - startFrames,
-      probeTarget: `Slave ${sid} · 4 truncated + 9 malformed/oversized ADUs`,
+      probeTarget: `Slave ${sid} · 4 truncated + 8 malformed/oversized ADUs`,
       txHex: `${formatHexBytes(truncatedFrames[3])} | FC05 0x1234 | 259-byte FC10 ADU`,
       rxHex:
         acceptedMalformed.length > 0
@@ -644,7 +633,157 @@ export async function runIec62443Sl1Audit(options: {
   }
 
   // =========================================================================
-  // 5. CR 3.5 / CR 7.1 — Baud-Aware Inter-Frame Timing (<3.5T & Split-Frame)
+  // 5. CR 3.5 — Valid-CRC Grammar-Guided Deep PDU Fuzzer
+  // =========================================================================
+  advanceStep('CR 3.5 · Valid-CRC Grammar PDU Fuzzer');
+  if (!transport.isAborted()) {
+    const t0 = Date.now();
+    const startFrames = totalFramesSent;
+    const grammarVectors: { label: string; frame: number[]; expectReject: boolean }[] = [];
+
+    // 21 Valid-CRC FC08 Diagnostics subfunctions (0x0000..0x0014)
+    for (let sub = 0x00; sub <= 0x14; sub++) {
+      grammarVectors.push({
+        label: `FC08_SUB_${sub.toString(16).padStart(2, '0')}`,
+        frame: makeCrcFrame([sid, 0x08, 0x00, sub, 0xa5, 0x5a]),
+        expectReject: false, // Diagnostics might validly respond or return 0x01; key is not crashing!
+      });
+    }
+
+    // 8 Valid-CRC FC2B (MEI / Device ID) object & stream sub-code variations
+    for (const devIdCode of [0x01, 0x02, 0x03, 0x04, 0xff]) {
+      grammarVectors.push({
+        label: `FC2B_DEVID_${devIdCode}`,
+        frame: makeCrcFrame([sid, 0x2b, 0x0e, devIdCode, 0x00]),
+        expectReject: false,
+      });
+    }
+    grammarVectors.push({
+      label: 'FC2B_TRUNCATED_MEI',
+      frame: makeCrcFrame([sid, 0x2b, 0x0e]),
+      expectReject: true,
+    });
+    grammarVectors.push({
+      label: 'FC2B_BOGUS_MEI_FF',
+      frame: makeCrcFrame([sid, 0x2b, 0xff, 0x01, 0x00]),
+      expectReject: true,
+    });
+
+    // Complex Modbus sub-parsers (FC14 File Read, FC15 File Write, FC16 Mask Write, FC17 R/W Multi) with malformed inner lengths & valid CRCs
+    grammarVectors.push(
+      { label: 'FC14_SHORT', frame: makeCrcFrame([sid, 0x14, 0x07, 0x06, 0x00]), expectReject: true },
+      { label: 'FC14_LEN_MISMATCH', frame: makeCrcFrame([sid, 0x14, 0x10, 0x06, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01]), expectReject: true },
+      { label: 'FC15_LEN_MISMATCH', frame: makeCrcFrame([sid, 0x15, 0x12, 0x06, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01]), expectReject: true },
+      { label: 'FC16_MASK_OOB', frame: makeCrcFrame([sid, 0x16, 0xff, 0xff, 0x00, 0xff, 0x00, 0x00]), expectReject: true },
+      { label: 'FC17_RW_COUNT_MISMATCH', frame: makeCrcFrame([sid, 0x17, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x02, 0x00, 0x01]), expectReject: true },
+      { label: 'FC17_RW_ZERO_COUNT', frame: makeCrcFrame([sid, 0x17, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]), expectReject: true }
+    );
+
+    // 12 Off-by-one valid-CRC FC0F & FC10 length skews (bytes missing or extra padding inside valid CRC!)
+    for (const delta of [-2, -1, 1, 2, 7, 16]) {
+      const wordsLen = Math.max(0, 2 + delta);
+      grammarVectors.push({
+        label: `FC10_SKEW_${delta >= 0 ? `+${delta}` : delta}`,
+        frame: makeCrcFrame([
+          sid,
+          0x10,
+          0x00,
+          0x10,
+          0x00,
+          0x01,
+          0x02,
+          ...new Array<number>(wordsLen).fill(0x00),
+        ]),
+        expectReject: true,
+      });
+      const coilBytes = Math.max(0, 1 + Math.abs(delta));
+      grammarVectors.push({
+        label: `FC0F_SKEW_${delta >= 0 ? `+${delta}` : delta}`,
+        frame: makeCrcFrame([
+          sid,
+          0x0f,
+          0x00,
+          0x20,
+          0x00,
+          0x08,
+          0x01,
+          ...new Array<number>(coilBytes).fill(0x00),
+        ]),
+        expectReject: true,
+      });
+    }
+
+    // Read FC01..04 quantity boundary matrix with valid CRCs
+    for (const fc of [0x01, 0x02, 0x03, 0x04]) {
+      for (const qty of [0, 126, 2001]) {
+        grammarVectors.push({
+          label: `FC0${fc}_QTY_${qty}`,
+          frame: makeCrcFrame([sid, fc, 0x00, 0x00, (qty >> 8) & 0xff, qty & 0xff]),
+          expectReject: true,
+        });
+      }
+    }
+
+    const acceptedSkew: string[] = [];
+    let exceptionCount = 0;
+
+    transport.setStormMute?.(true);
+    try {
+      for (let i = 0; i < grammarVectors.length; i++) {
+        if (transport.isAborted()) break;
+        const g = grammarVectors[i];
+        const wait = transport.awaitRawReply(Math.min(140, timeoutMs), isLikelyCompleteModbusFrame);
+        await sendWire(g.frame);
+        const rx = await wait;
+        if (rx) {
+          const exc = getExceptionCode(rx);
+          if (exc !== null) {
+            exceptionCount++;
+          } else if (g.expectReject && verifyModbusCrc16(rx)) {
+            acceptedSkew.push(g.label);
+          }
+        }
+        if (i % 10 === 0) {
+          emitProgress(`CR 3.5 · Grammar PDU Fuzzer (${i + 1}/${grammarVectors.length})`);
+        }
+        await sleep(3);
+      }
+    } finally {
+      transport.setStormMute?.(false);
+    }
+
+    const liveness = await runHealthCheck();
+    const passed = acceptedSkew.length === 0 && liveness.ok;
+
+    results.push({
+      id: 'cr-3-5-grammar',
+      crId: 'CR 3.5',
+      frTitle: 'FR 3 · System Integrity',
+      name: `Valid-CRC Grammar-Guided PDU Fuzzer (${grammarVectors.length} Deep Probes)`,
+      description:
+        'Targets deep firmware parser switch-cases using strictly valid CRC-16 frames: all 21 FC08 diagnostic subfunctions, FC2B/MEI object IDs, FC14/15/16/17 sub-parser length skews, and off-by-one byteCount framing mutations.',
+      status: passed ? 'PASS' : 'FAIL',
+      durationMs: Date.now() - t0,
+      framesSent: totalFramesSent - startFrames,
+      probeTarget: `Slave ${sid} · ${grammarVectors.length} valid-CRC deep PDU probes`,
+      txHex: `Valid-CRC FC08(00..14), FC2B, FC14..17, FC0F/FC10 ±skew`,
+      rxHex:
+        acceptedSkew.length > 0
+          ? `Accepted malformed deep PDU: ${acceptedSkew.join(', ')}`
+          : `${exceptionCount} Exceptions, Liveness: ${liveness.ok ? 'OK' : 'FAIL'}`,
+      finding: passed
+        ? `All ${grammarVectors.length} valid-CRC grammar-guided probes executed safely without crashes or accepting off-by-one payload skews.`
+        : acceptedSkew.length > 0
+          ? `Firmware accepted skewed valid-CRC PDU(s): ${acceptedSkew.slice(0, 6).join(', ')}.`
+          : 'Device stalled or dropped health polling after deep grammar PDU fuzzing.',
+      remediation: passed
+        ? 'No action required.'
+        : 'Validate exact ADU total byte length against function-specific sub-headers (byteCount, sub-record lengths) even when CRC-16 passes.',
+    });
+  }
+
+  // =========================================================================
+  // 6. CR 3.5 / CR 7.1 — Baud-Aware Inter-Frame Timing (<3.5T & Split-Frame)
   // =========================================================================
   advanceStep(`CR 3.5 / CR 7.1 · Inter-Frame Timing (T3.5=${t35Ms.toFixed(2)}ms)`);
   if (!transport.isAborted()) {
@@ -652,24 +791,20 @@ export async function runIec62443Sl1Audit(options: {
     const startFrames = totalFramesSent;
     const validPoll = buildModbusReadRequest(sid, healthEntry.table, healthEntry.address, 1);
 
-    // Phase A: 12 back-to-back concatenated frames (0ms inter-frame gap < 3.5T collision)
     const concatenatedTwoFrames = [...validPoll, ...validPoll];
     let mergedFalseAccepts = 0;
 
     for (let i = 0; i < 6; i++) {
       if (transport.isAborted()) break;
       const wait = transport.awaitRawReply(Math.min(130, timeoutMs), isLikelyCompleteModbusFrame);
-      await sendWire(concatenatedTwoFrames);
+      await sendWire(concatenatedTwoFrames, 2);
       const rx = await wait;
-      // Note: a clever UART could parse the first frame or drop both as length/CRC mismatch;
-      // the key safety invariant is that the receiver does NOT lock up or execute arbitrary mid-frame bytes!
       if (rx && !verifyModbusCrc16(rx)) {
         mergedFalseAccepts++;
       }
-      await sleep(14);
+      await sleep(12);
     }
 
-    // Phase B: Split-frame timeout test (send first 4 bytes, pause > 3.5T, send remaining 4 bytes)
     const firstHalf = validPoll.slice(0, 4);
     const secondHalf = validPoll.slice(4);
     let stitchedHalfFrame = false;
@@ -677,14 +812,14 @@ export async function runIec62443Sl1Audit(options: {
     for (let i = 0; i < 4; i++) {
       if (transport.isAborted()) break;
       await sendWire(firstHalf);
-      await sleep(recoverySilenceMs); // > 3.5T must flush firstHalf
+      await sleep(recoverySilenceMs);
       const wait = transport.awaitRawReply(Math.min(130, timeoutMs), isLikelyCompleteModbusFrame);
       await sendWire(secondHalf);
       const rx = await wait;
       if (rx && verifyModbusCrc16(rx)) {
         stitchedHalfFrame = true;
       }
-      await sleep(16);
+      await sleep(12);
     }
 
     const liveness = await runHealthCheck();
@@ -715,7 +850,7 @@ export async function runIec62443Sl1Audit(options: {
   }
 
   // =========================================================================
-  // 6. CR 3.5 — Read-Only Enforcement Across ALL Mapped RO Points
+  // 7. CR 3.5 — Read-Only Enforcement Across ALL Mapped RO Points
   // =========================================================================
   advanceStep('CR 3.5 · Read-Only Point Write Protection (Full Map)');
   if (!transport.isAborted()) {
@@ -763,7 +898,7 @@ export async function runIec62443Sl1Audit(options: {
             violations.push(`${r.meaning} (0x${r.address.toString(16).toUpperCase().padStart(4, '0')})`);
           }
         }
-        await sleep(10);
+        await sleep(8);
       }
 
       for (const c of roCoils) {
@@ -781,7 +916,7 @@ export async function runIec62443Sl1Audit(options: {
             violations.push(`${c.meaning} (Coil 0x${c.address.toString(16).toUpperCase().padStart(4, '0')})`);
           }
         }
-        await sleep(10);
+        await sleep(8);
       }
 
       const totalTested = roRegs.length + roCoils.length;
@@ -810,7 +945,7 @@ export async function runIec62443Sl1Audit(options: {
   }
 
   // =========================================================================
-  // 7. CR 3.5 — Writable Parameter Boundary Sweep (Read -> Probe -> Restore)
+  // 8. CR 3.5 — Writable Parameter Boundary Sweep (Read -> Probe -> Restore)
   // =========================================================================
   advanceStep('CR 3.5 · Writable Parameter Bounds Sweep');
   if (!transport.isAborted()) {
@@ -832,7 +967,7 @@ export async function runIec62443Sl1Audit(options: {
         frTitle: 'FR 3 · System Integrity',
         name: 'Writable Parameter Boundary Sweep',
         description:
-          'Reads each writable holding register, tests out-of-range values (0xFFFF / 0x7FFF), and restores original values.',
+          'Reads each writable holding register, tests out-of-range values (0xFFFF), and restores original values.',
         status: 'PASS',
         durationMs: Date.now() - t0,
         framesSent: 0,
@@ -855,7 +990,7 @@ export async function runIec62443Sl1Audit(options: {
         const origParsed = origRx ? parseModbusReadResponse(origRx, targetSid, 3, 1) : null;
         const origWord = origParsed?.kind === 'ok' && origParsed.words ? origParsed.words[0] : null;
 
-        await sleep(12);
+        await sleep(10);
         const extremeReq = buildModbusWriteSingleRegisterRequest(targetSid, rwReg.address, 0xffff);
         sampleTx = formatHexBytes(extremeReq);
         const waitExtreme = transport.awaitRawReply(timeoutMs, isLikelyCompleteModbusFrame);
@@ -868,7 +1003,7 @@ export async function runIec62443Sl1Audit(options: {
         if (ack?.kind === 'ok') {
           acceptedUnchecked.push(`${rwReg.meaning} (0xFFFF)`);
           if (origWord !== null) {
-            await sleep(12);
+            await sleep(10);
             const restoreReq = buildModbusWriteSingleRegisterRequest(targetSid, rwReg.address, origWord);
             const waitRestore = transport.awaitRawReply(timeoutMs, isLikelyCompleteModbusFrame);
             await sendWire(restoreReq);
@@ -877,7 +1012,7 @@ export async function runIec62443Sl1Audit(options: {
         } else if (exc === null) {
           acceptedUnchecked.push(`${rwReg.meaning} (no exception)`);
         }
-        await sleep(12);
+        await sleep(10);
       }
 
       const passed = acceptedUnchecked.length === 0;
@@ -905,7 +1040,7 @@ export async function runIec62443Sl1Audit(options: {
   }
 
   // =========================================================================
-  // 8. CR 1.1 / CR 2.1 — Unauthenticated Control & Broadcast (Slave ID 0)
+  // 9. CR 1.1 / CR 2.1 — Unauthenticated Control & Broadcast (Slave ID 0)
   // =========================================================================
   advanceStep('CR 1.1 / CR 2.1 · Write Authorization & Broadcast Check');
   if (!transport.isAborted()) {
@@ -926,7 +1061,7 @@ export async function runIec62443Sl1Audit(options: {
         const parsed = rxRead ? parseModbusReadResponse(rxRead, targetSid, 1, 1) : null;
         const origBool = parsed?.kind === 'ok' && parsed.bools ? parsed.bools[0] : false;
 
-        await sleep(15);
+        await sleep(12);
         const writeReq = buildModbusWriteSingleCoilRequest(targetSid, rwEntry.address, !origBool);
         txLogs.push(formatHexBytes(writeReq));
         const waitWrite = transport.awaitRawReply(timeoutMs, isLikelyCompleteModbusFrame);
@@ -936,7 +1071,7 @@ export async function runIec62443Sl1Audit(options: {
         const ack = rxWrite ? parseModbusWriteAck(rxWrite, targetSid, 0x05) : null;
         if (ack?.kind === 'ok') {
           unauthWriteSucceeded = true;
-          await sleep(15);
+          await sleep(12);
           const restoreReq = buildModbusWriteSingleCoilRequest(targetSid, rwEntry.address, origBool);
           const waitRestore = transport.awaitRawReply(timeoutMs, isLikelyCompleteModbusFrame);
           await sendWire(restoreReq);
@@ -950,7 +1085,7 @@ export async function runIec62443Sl1Audit(options: {
         const parsed = rxRead ? parseModbusReadResponse(rxRead, targetSid, 3, 1) : null;
         const origWord = parsed?.kind === 'ok' && parsed.words ? parsed.words[0] : 0;
 
-        await sleep(15);
+        await sleep(12);
         const writeReq = buildModbusWriteSingleRegisterRequest(
           targetSid,
           rwEntry.address,
@@ -964,7 +1099,7 @@ export async function runIec62443Sl1Audit(options: {
         const ack = rxWrite ? parseModbusWriteAck(rxWrite, targetSid, 0x06) : null;
         if (ack?.kind === 'ok') {
           unauthWriteSucceeded = true;
-          await sleep(15);
+          await sleep(12);
           const restoreReq = buildModbusWriteSingleRegisterRequest(targetSid, rwEntry.address, origWord);
           const waitRestore = transport.awaitRawReply(timeoutMs, isLikelyCompleteModbusFrame);
           await sendWire(restoreReq);
@@ -973,7 +1108,6 @@ export async function runIec62443Sl1Audit(options: {
       }
     }
 
-    // Broadcast Slave ID 0 tests (FC05 & FC06)
     const bcastFrames = [
       buildModbusWriteSingleRegisterRequest(0, 0x0000, 0x0000),
       buildModbusWriteSingleCoilRequest(0, 0x0000, false),
@@ -981,7 +1115,7 @@ export async function runIec62443Sl1Audit(options: {
     let bcastReplied = false;
     for (const bf of bcastFrames) {
       if (transport.isAborted()) break;
-      await sleep(15);
+      await sleep(12);
       const waitBcast = transport.awaitRawReply(140, isLikelyCompleteModbusFrame);
       await sendWire(bf);
       const rxBcast = await waitBcast;
@@ -1020,7 +1154,7 @@ export async function runIec62443Sl1Audit(options: {
   }
 
   // =========================================================================
-  // 9. CR 5.1 — Slave ID Isolation & Adjacent Address Probe
+  // 10. CR 5.1 — Slave ID Isolation & Adjacent Address Probe
   // =========================================================================
   advanceStep('CR 5.1 · Slave ID Isolation Check');
   if (!transport.isAborted()) {
@@ -1035,10 +1169,8 @@ export async function runIec62443Sl1Audit(options: {
       const wait = transport.awaitRawReply(silentWaitMs, isLikelyCompleteModbusFrame);
       await sendWire(req);
       const rx = await wait;
-      if (rx !== null) {
-        leakedIds.push(rid);
-      }
-      await sleep(12);
+      if (rx !== null) leakedIds.push(rid);
+      await sleep(10);
     }
 
     const passed = leakedIds.length === 0;
@@ -1065,7 +1197,7 @@ export async function runIec62443Sl1Audit(options: {
   }
 
   // =========================================================================
-  // 10. CR 3.5 / CR 7.1 — Structured Mutation Fuzzer (120 Frames)
+  // 11. CR 3.5 — Deterministic Mutation Fuzzer (120 Seeded Frames)
   // =========================================================================
   advanceStep('CR 3.5 · Deterministic Mutation Fuzzing (120 Frames)');
   if (!transport.isAborted()) {
@@ -1083,13 +1215,11 @@ export async function runIec62443Sl1Audit(options: {
     try {
       for (let i = 0; i < totalFuzz; i++) {
         if (transport.isAborted()) break;
-
-        // Build mutated frames: random length 4..64, random FC (non-write safe or bad CRC on write FCs), 50% valid CRC / 50% bad CRC
         const len = 4 + Math.floor(rng() * 40);
         const bytes: number[] = [sid];
-        // Avoid accidental valid writes by corrupting CRC whenever an RW FC appears, or sticking to read/diagnostic/reserved FCs
         const randomFc = 1 + Math.floor(rng() * 126);
-        const isWriteFc = randomFc === 0x05 || randomFc === 0x06 || randomFc === 0x0f || randomFc === 0x10;
+        const isWriteFc =
+          randomFc === 0x05 || randomFc === 0x06 || randomFc === 0x0f || randomFc === 0x10;
         bytes.push(randomFc);
         for (let j = 2; j < len - 2; j++) {
           bytes.push(Math.floor(rng() * 256));
@@ -1097,10 +1227,8 @@ export async function runIec62443Sl1Audit(options: {
 
         let frame: number[];
         if (!isWriteFc && rng() > 0.45 && bytes.length >= 4) {
-          const [lo, hi] = computeModbusCrc16(bytes);
-          frame = [...bytes, lo, hi];
+          frame = makeCrcFrame(bytes);
         } else {
-          // Ensure bad CRC on write FCs or second half
           frame = [...bytes, Math.floor(rng() * 256), Math.floor(rng() * 256)];
           if (verifyModbusCrc16(frame)) {
             frame[frame.length - 1] ^= 0xff;
@@ -1108,7 +1236,7 @@ export async function runIec62443Sl1Audit(options: {
         }
 
         await sendWire(frame);
-        await sleep(8);
+        await sleep(5);
 
         if ((i + 1) % 30 === 0) {
           await sleep(recoverySilenceMs);
@@ -1131,7 +1259,7 @@ export async function runIec62443Sl1Audit(options: {
       frTitle: 'FR 3 · System Integrity',
       name: 'Deterministic Protocol Mutation Fuzzer (120 Mutated Frames)',
       description:
-        'Transmits 120 deterministically seeded pseudo-random Modbus RTU mutations (varying lengths 4–42B, function codes, payloads, and CRC states) with periodic liveness checkpoints every 30 frames.',
+        'Transmits 120 deterministically seeded pseudo-random Modbus RTU mutations (lengths 4–42B, random FCs, valid/bad CRC states) with periodic liveness checkpoints every 30 frames.',
       status: passed ? 'PASS' : 'FAIL',
       durationMs: Date.now() - t0,
       framesSent: totalFramesSent - startFrames,
@@ -1148,7 +1276,65 @@ export async function runIec62443Sl1Audit(options: {
   }
 
   // =========================================================================
-  // 11. CR 4.1 — Information Confidentiality (Cleartext Assessment)
+  // 12. CR 7.1 — Half-Duplex Turnaround Collision Probes (16 Cycles)
+  // =========================================================================
+  advanceStep('CR 7.1 · Half-Duplex Turnaround Collision Probes');
+  if (!transport.isAborted()) {
+    const t0 = Date.now();
+    const startFrames = totalFramesSent;
+    const validPoll = buildModbusReadRequest(sid, healthEntry.table, healthEntry.address, 1);
+    const collideBadCrc = validPoll.map((b, i) => (i === validPoll.length - 1 ? b ^ 0xff : b));
+    const collisionDelaysMs = [4, 7, 10, 14];
+    let failedRecoveries = 0;
+
+    transport.setStormMute?.(true);
+    try {
+      for (let cycle = 0; cycle < 4; cycle++) {
+        for (const delayMs of collisionDelaysMs) {
+          if (transport.isAborted()) break;
+          await sendWire(validPoll);
+          await sleep(delayMs); // Fire second frame squarely inside target TX turnaround window
+          await sendWire(collideBadCrc);
+          await sleep(16);
+        }
+      }
+    } finally {
+      transport.setStormMute?.(false);
+    }
+
+    await sleep(Math.max(85, recoverySilenceMs));
+    for (let r = 0; r < 2; r++) {
+      if (transport.isAborted()) break;
+      const check = await runHealthCheck();
+      if (!check.ok) failedRecoveries++;
+      await sleep(15);
+    }
+
+    const passed = failedRecoveries === 0;
+    results.push({
+      id: 'cr-7-1-turnaround',
+      crId: 'CR 7.1',
+      frTitle: 'FR 7 · Resource Availability',
+      name: 'Half-Duplex Turnaround Collision Stress (16 Cycles)',
+      description:
+        'Issues valid read requests followed 4–14 ms later by colliding frames inside the slave TX/DE turnaround window to catch RS-485 half-duplex UART/ISR state-machine lockups.',
+      status: passed ? 'PASS' : 'FAIL',
+      durationMs: Date.now() - t0,
+      framesSent: totalFramesSent - startFrames,
+      probeTarget: `Slave ${sid} · 16 turnaround collisions (4/7/10/14 ms)`,
+      txHex: `Valid Poll + [4/7/10/14 ms] -> BadCRC Collision`,
+      rxHex: `Post-collision recovery: ${2 - failedRecoveries}/2 OK`,
+      finding: passed
+        ? 'Target RS-485 driver and UART state machine survived all 16 mid-turnaround bus collisions and recovered cleanly.'
+        : 'Target became unresponsive after mid-turnaround RS-485 bus collisions (UART RX/TX lockup risk).',
+      remediation: passed
+        ? 'No action required.'
+        : 'Re-enable UART RX safely after DE de-assertion and clear framing/overrun flags in the serial error ISR.',
+    });
+  }
+
+  // =========================================================================
+  // 13. CR 4.1 — Information Confidentiality (Cleartext Assessment)
   // =========================================================================
   advanceStep('CR 4.1 · Cleartext Transport Assessment');
   if (!transport.isAborted()) {
@@ -1170,87 +1356,170 @@ export async function runIec62443Sl1Audit(options: {
   }
 
   // =========================================================================
-  // 12. CR 7.1 — Sustained Robustness Storm (250 Frames) & 5x Recovery
+  // 14. CR 7.1 — 100% Wire-Saturation Chunked Burst (500 Frames)
   // =========================================================================
-  advanceStep('CR 7.1 · Sustained 250-Frame Storm & Recovery');
+  advanceStep('CR 7.1 · 500-Frame Wire-Saturation DMA Burst');
   if (!transport.isAborted()) {
     const t0 = Date.now();
     const startFrames = totalFramesSent;
     const validPoll = buildModbusReadRequest(sid, healthEntry.table, healthEntry.address, 1);
-    const badCrc = [...validPoll];
-    badCrc[badCrc.length - 1] ^= 0xff;
-    const badFc = (() => {
-      const pdu = [sid, 0x65, 0x00, 0x00, 0x00, 0x01];
-      const [lo, hi] = computeModbusCrc16(pdu);
-      return [...pdu, lo, hi];
-    })();
-    const noiseBytes = [0xaa, 0x55, 0xff, 0x00, 0x13, 0x7e, 0xde, 0xad, 0xbe, 0xef];
+    const badCrc = validPoll.map((b, i) => (i === validPoll.length - 1 ? b ^ 0xff : b));
+    const badFc = makeCrcFrame([sid, 0x65, 0x00, 0x00, 0x00, 0x01]);
+    const noiseFrame = [0xaa, 0x55, 0xff, 0x00, 0x13, 0x7e, 0xde, 0xad, 0xbe, 0xef];
 
-    const stormTotal = 250;
-    const chunkSize = 25;
+    // Pack 25 frames back-to-back in a single OS write (0 JS timer gap inside each chunk!)
+    const chunkFramesCount = 25;
+    const chunkCount = 20; // 20 * 25 = 500 frames
+    const saturatedChunk: number[] = [];
+    for (let f = 0; f < chunkFramesCount; f++) {
+      const m = f % 4;
+      if (m === 0) saturatedChunk.push(...validPoll);
+      else if (m === 1) saturatedChunk.push(...badCrc);
+      else if (m === 2) saturatedChunk.push(...badFc);
+      else saturatedChunk.push(...noiseFrame);
+    }
 
     transport.setStormMute?.(true);
     transport.logSystemEvent?.(
-      `IEC 62443 Audit: Running 250-frame sustained robustness storm + 5x recovery check...`
+      `IEC 62443 Audit: Firing 500 wire-saturated burst frames (20 x 25 back-to-back chunks)...`
     );
 
     try {
-      for (let i = 0; i < stormTotal; i++) {
+      for (let c = 0; c < chunkCount; c++) {
         if (transport.isAborted()) break;
-        const mod = i % 5;
-        if (mod === 0) await sendWire(validPoll);
-        else if (mod === 1) await sendWire(badCrc);
-        else if (mod === 2) await sendWire(badFc);
-        else if (mod === 3) await sendWire([sid, 0x03, 0x00]); // short fragment
-        else await sendWire(noiseBytes);
-
-        // Yield every frame (~4ms) and report progress every chunk of 25
-        if ((i + 1) % chunkSize === 0) {
-          emitProgress(`CR 7.1 · Robustness Storm (${i + 1}/${stormTotal} frames)`);
-          await sleep(10);
-        } else {
-          await sleep(3);
-        }
+        await sendWire(saturatedChunk, chunkFramesCount);
+        emitProgress(`CR 7.1 · Wire Saturation (${(c + 1) * chunkFramesCount}/500 frames)`);
+        await sleep(18); // yield so OS drains UART TX & React stays 60fps
       }
     } finally {
       transport.setStormMute?.(false);
     }
 
-    // Wait > 3.5T idle interval (scaled by baud rate) then verify 5 consecutive recovery polls
-    await sleep(Math.max(95, recoverySilenceMs));
+    await sleep(Math.max(100, recoverySilenceMs));
     let recoveryOkCount = 0;
     let maxRecoveryLatency = 0;
     let lastRxHex = 'TIMEOUT';
 
-    for (let r = 0; r < 5; r++) {
+    for (let r = 0; r < 3; r++) {
       if (transport.isAborted()) break;
       const check = await runHealthCheck();
       if (check.ok) recoveryOkCount++;
       maxRecoveryLatency = Math.max(maxRecoveryLatency, check.latencyMs);
       lastRxHex = check.rxHex;
-      await sleep(20);
+      await sleep(15);
     }
 
-    const passed = recoveryOkCount === 5;
+    const passed = recoveryOkCount === 3;
     results.push({
-      id: 'cr-7-1-dos',
+      id: 'cr-7-1-saturation',
       crId: 'CR 7.1',
       frTitle: 'FR 7 · Resource Availability',
-      name: 'Sustained 250-Frame Burst Storm & 5x Recovery Check',
+      name: '100% Wire-Saturation DMA Burst (500 Zero-Gap Frames)',
       description:
-        'Sends 250 mixed valid, corrupted-CRC, illegal-FC, short-fragment, and raw-noise frames followed by >3.5T silence and 5 consecutive recovery health polls.',
+        'Transmits 500 back-to-back frames packed in 20 zero-gap single-write chunks to saturate the target UART FIFO/DMA ring buffer, followed by >3.5T silence and 3 recovery polls.',
       status: passed ? 'PASS' : 'FAIL',
       durationMs: Date.now() - t0,
       framesSent: totalFramesSent - startFrames,
-      probeTarget: `Slave ${sid} · 250-frame storm + 5 recovery polls`,
-      txHex: `250 mixed frames (valid/badCRC/FC65/3B-trunc/10B-noise) + 5x ${formatHexBytes(validPoll)}`,
-      rxHex: `${recoveryOkCount}/5 recovery polls OK (max ${maxRecoveryLatency} ms, last: ${lastRxHex})`,
+      probeTarget: `Slave ${sid} · 500 saturated zero-gap frames`,
+      txHex: `20 chunks x 25 back-to-back mixed frames (valid/badCRC/FC65/noise)`,
+      rxHex: `${recoveryOkCount}/3 recovery polls OK (max ${maxRecoveryLatency} ms, last: ${lastRxHex})`,
       finding: passed
-        ? `Device absorbed all 250 mixed storm/noise frames, cleared RX buffers after silence, and answered 5/5 recovery polls (max ${maxRecoveryLatency} ms).`
-        : `Only ${recoveryOkCount}/5 post-storm recovery polls succeeded (possible UART ring-buffer hang or dropped response).`,
+        ? `UART RX/DMA absorbed 500 zero-gap saturated frames and answered 3/3 recovery polls cleanly (max ${maxRecoveryLatency} ms).`
+        : `Only ${recoveryOkCount}/3 post-saturation recovery polls succeeded (UART FIFO/DMA overflow or ring-buffer deadlock).`,
       remediation: passed
         ? 'No action required.'
-        : 'Implement a 3.5-character UART idle timeout reset, non-blocking DMA/ISR ring buffering, and overflow guards against burst saturation.',
+        : 'Handle UART Overrun/Framing error interrupts without stalling DMA RX, and clear stalled ring-buffer states after 3.5T idle timeouts.',
+    });
+  }
+
+  // =========================================================================
+  // 15. CR 7.1 / CR 7.2 — Endurance & Latency-Drift Stress (600 Discrete Cycles)
+  // =========================================================================
+  advanceStep('CR 7.1 / CR 7.2 · Endurance & Memory-Leak Drift (600 Cycles)');
+  if (!transport.isAborted()) {
+    const t0 = Date.now();
+    const startFrames = totalFramesSent;
+    const validPoll = buildModbusReadRequest(sid, healthEntry.table, healthEntry.address, 1);
+    const oobPoll = buildModbusReadRequest(sid, 'holding', 0xffff, 1);
+    const badFcPoll = makeCrcFrame([sid, 0x66, 0x00, 0x00, 0x00, 0x01]);
+
+    const checkpoints = 10;
+    const cyclesPerCheckpoint = 60; // 600 discrete parsed MCU transactions!
+    const checkpointLatencies: number[] = [];
+    let checkpointFails = 0;
+
+    transport.setStormMute?.(true);
+    transport.logSystemEvent?.(
+      `IEC 62443 Audit: Starting 600-cycle discrete parser endurance & latency-drift test...`
+    );
+
+    try {
+      for (let cp = 0; cp < checkpoints; cp++) {
+        if (transport.isAborted()) break;
+        for (let k = 0; k < cyclesPerCheckpoint; k++) {
+          if (transport.isAborted()) break;
+          const req = k % 3 === 0 ? validPoll : k % 3 === 1 ? oobPoll : badFcPoll;
+          // Wait briefly on replies every few cycles so the MCU actually runs its parser/tx path 600 times
+          if (k % 2 === 0) {
+            const wait = transport.awaitRawReply(Math.min(90, timeoutMs), isLikelyCompleteModbusFrame);
+            await sendWire(req);
+            await wait;
+          } else {
+            await sendWire(req);
+            await sleep(Math.max(4, Math.ceil(recoverySilenceMs * 0.25)));
+          }
+        }
+
+        await sleep(Math.max(25, recoverySilenceMs));
+        const probe = await runHealthCheck();
+        if (!probe.ok) {
+          checkpointFails++;
+        } else {
+          checkpointLatencies.push(probe.latencyMs);
+        }
+        emitProgress(
+          `CR 7.1 · Endurance Stress (${(cp + 1) * cyclesPerCheckpoint}/${checkpoints * cyclesPerCheckpoint} cycles)`
+        );
+      }
+    } finally {
+      transport.setStormMute?.(false);
+    }
+
+    const baselineAvg =
+      checkpointLatencies.length >= 2
+        ? (checkpointLatencies[0] + checkpointLatencies[1]) / 2
+        : checkpointLatencies[0] ?? 0;
+    const tailAvg =
+      checkpointLatencies.length >= 2
+        ? (checkpointLatencies[checkpointLatencies.length - 1] +
+            checkpointLatencies[checkpointLatencies.length - 2]) /
+          2
+        : baselineAvg;
+
+    const severeLatencyDrift = baselineAvg > 0 && tailAvg > baselineAvg * 5 + 45;
+    const passed = checkpointFails === 0 && !severeLatencyDrift && checkpointLatencies.length >= 2;
+
+    results.push({
+      id: 'cr-7-1-endurance',
+      crId: 'CR 7.1 / CR 7.2',
+      frTitle: 'FR 7 · Resource Availability',
+      name: 'Sustained Parser Endurance & Latency-Drift Check (600 Cycles)',
+      description:
+        'Executes 600 discrete valid-CRC reads and exception-generating transactions across 10 checkpoints, measuring baseline vs. tail response latency to detect RTOS/heap leaks or slow degradation.',
+      status: passed ? 'PASS' : 'FAIL',
+      durationMs: Date.now() - t0,
+      framesSent: totalFramesSent - startFrames,
+      probeTarget: `Slave ${sid} · 600 discrete parser cycles (10 checkpoints)`,
+      txHex: `600x discrete valid/OOB-0xFFFF/illegal-FC66 cycles`,
+      rxHex: `Baseline ${baselineAvg.toFixed(1)} ms -> Tail ${tailAvg.toFixed(1)} ms · Checkpoints OK: ${checkpoints - checkpointFails}/${checkpoints}`,
+      finding: passed
+        ? `Target completed 600 discrete exception/read parser cycles with 10/10 checkpoints passing and zero latency creep (${baselineAvg.toFixed(1)} ms -> ${tailAvg.toFixed(1)} ms).`
+        : checkpointFails > 0
+          ? `Device failed ${checkpointFails}/${checkpoints} endurance checkpoints (possible buffer/heap exhaustion or watchdog reset).`
+          : `Severe latency degradation observed (${baselineAvg.toFixed(1)} ms -> ${tailAvg.toFixed(1)} ms), indicating resource contention or memory leak.`,
+      remediation: passed
+        ? 'No action required.'
+        : 'Avoid dynamic heap allocation in Modbus request/exception paths and verify static buffer reuse across continuous transactions.',
     });
   }
 

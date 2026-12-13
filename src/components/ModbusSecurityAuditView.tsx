@@ -143,9 +143,9 @@ export function ModbusSecurityAuditView({
               </span>{' '}
               (Slave {activeMap.slaveId} · {activeMap.entries.length} mapped points ·{' '}
               {serialConfig.baudRate} bps, T3.5 ≈ {estimate.t35Ms} ms): multi-vector CRC corruption,
-              full FC 0x07–0x7F sweep, 259B oversized ADUs, baud-aware &lt;3.5T collisions, full RO
-              write protection, RW bounds restore, auth/broadcast, Slave ID isolation, 120-frame
-              mutation fuzzer, and a 250-frame storm.
+              full FC 0x07–0x7F sweep, 259B oversized ADUs, valid-CRC grammar PDU fuzzer, baud-aware
+              &lt;3.5T timing, full RO/RW/auth probes, turnaround collisions, 500-frame zero-gap
+              saturation, and 600-cycle endurance latency-drift testing.
             </p>
           </div>
 
