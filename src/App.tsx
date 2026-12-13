@@ -1,0 +1,657 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { LeftSidebar } from './components/LeftSidebar';
+import { RightPanel } from './components/RightPanel';
+import { SaveSessionModal } from './components/SaveSessionModal';
+import { TerminalViewport } from './components/TerminalViewport';
+import { TopBar } from './components/TopBar';
+import { DEFAULT_MACROS, DEFAULT_TEST_SCRIPTS } from './data/presets';
+import { SerialTransportManager } from './services/serialTransport';
+import type {
+  MacroItem,
+  PortDescriptor,
+  SavedSession,
+  ScriptLogEntry,
+  ScriptRunStatus,
+  SerialFrame,
+  SerialPortConfig,
+  TerminalViewMode,
+  TestScript,
+} from './types/serial';
+import { runAutomatedTestScript } from './utils/scriptRunner';
+import {
+  computeModbusCrc16,
+  decodeProtocolHint,
+  encodeAsciiWithLineEnding,
+  exportSessionToCsv,
+  exportSessionToHexDump,
+  exportSessionToJson,
+  exportSessionToText,
+  formatAsciiPrintable,
+  parseHexInput,
+  triggerFileDownload,
+} from './utils/serialProtocol';
+import { Vt100Emulator, type VtScreenState } from './utils/vt100Engine';
+
+const STORAGE_KEYS = {
+  darkMode: 'serialbus.darkMode',
+  macros: 'serialbus.macros',
+  scripts: 'serialbus.scripts',
+  sessions: 'serialbus.sessions',
+};
+
+const INITIAL_CONFIG: SerialPortConfig = {
+  portPath: '/dev/ttyUSB0',
+  baudRate: 115200,
+  dataBits: 8,
+  parity: 'none',
+  stopBits: 1,
+  flowControl: 'none',
+  passiveMode: false,
+  rs485DeControl: true,
+};
+
+function readStorage<T>(key: string, fallback: T): T {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return fallback;
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+export default function App() {
+  const [darkMode, setDarkMode] = useState<boolean>(() =>
+    readStorage<boolean>(STORAGE_KEYS.darkMode, true)
+  );
+  const [rightPanelOpen, setRightPanelOpen] = useState(false);
+
+  // Port & Connection State
+  const [ports, setPorts] = useState<PortDescriptor[]>([]);
+  const [selectedPortId, setSelectedPortId] = useState<string>('sim://rs485-modbus');
+  const [config, setConfig] = useState<SerialPortConfig>(INITIAL_CONFIG);
+  const [isConnected, setIsConnected] = useState(false);
+  const [isConnecting, setIsConnecting] = useState(false);
+
+  // Terminal & Capture State
+  const [viewMode, setViewMode] = useState<TerminalViewMode>('packet');
+  const [autoScroll, setAutoScroll] = useState(true);
+  const [showTimestamps, setShowTimestamps] = useState(true);
+  const [frames, setFrames] = useState<SerialFrame[]>([]);
+
+  const vtRef = useRef<Vt100Emulator>(new Vt100Emulator(96, 26));
+  const [vtScreen, setVtScreen] = useState<VtScreenState>(() => vtRef.current.getSnapshot());
+
+  // Saved Sessions
+  const [savedSessions, setSavedSessions] = useState<SavedSession[]>(() =>
+    readStorage<SavedSession[]>(STORAGE_KEYS.sessions, [])
+  );
+  const [loadedSession, setLoadedSession] = useState<SavedSession | null>(null);
+  const [saveModalOpen, setSaveModalOpen] = useState(false);
+
+  // Macros
+  const [macros, setMacros] = useState<MacroItem[]>(() =>
+    readStorage<MacroItem[]>(STORAGE_KEYS.macros, DEFAULT_MACROS)
+  );
+  const [activeRepeatMacroId, setActiveRepeatMacroId] = useState<string | null>(null);
+  const repeatTimerRef = useRef<number | null>(null);
+
+  // Scripting Engine
+  const [scripts, setScripts] = useState<TestScript[]>(() =>
+    readStorage<TestScript[]>(STORAGE_KEYS.scripts, DEFAULT_TEST_SCRIPTS)
+  );
+  const [selectedScriptId, setSelectedScriptId] = useState<string>(
+    () => readStorage<TestScript[]>(STORAGE_KEYS.scripts, DEFAULT_TEST_SCRIPTS)[0]?.id ?? ''
+  );
+  const [scriptLogs, setScriptLogs] = useState<ScriptLogEntry[]>([]);
+  const [scriptStatus, setScriptStatus] = useState<ScriptRunStatus>('idle');
+  const scriptAbortRef = useRef<AbortController | null>(null);
+
+  // Frame refs & subscribers for async test scripts
+  const lastFrameTimestampRef = useRef<number>(Date.now());
+  const framesRef = useRef<SerialFrame[]>([]);
+  const frameListenersRef = useRef<Set<(frame: SerialFrame) => void>>(new Set());
+  const isConnectedRef = useRef(isConnected);
+  const passiveModeRef = useRef(config.passiveMode);
+
+  useEffect(() => {
+    isConnectedRef.current = isConnected;
+  }, [isConnected]);
+
+  useEffect(() => {
+    passiveModeRef.current = config.passiveMode;
+  }, [config.passiveMode]);
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', darkMode);
+    localStorage.setItem(STORAGE_KEYS.darkMode, JSON.stringify(darkMode));
+  }, [darkMode]);
+
+  useEffect(() => {
+    localStorage.setItem(STORAGE_KEYS.macros, JSON.stringify(macros));
+  }, [macros]);
+
+  useEffect(() => {
+    localStorage.setItem(STORAGE_KEYS.scripts, JSON.stringify(scripts));
+  }, [scripts]);
+
+  useEffect(() => {
+    localStorage.setItem(STORAGE_KEYS.sessions, JSON.stringify(savedSessions));
+  }, [savedSessions]);
+
+  const appendFrame = useCallback(
+    (partial: Omit<SerialFrame, 'id' | 'timestamp' | 'deltaMs'>) => {
+      const now = Date.now();
+      const deltaMs = framesRef.current.length === 0 ? 0 : now - lastFrameTimestampRef.current;
+      lastFrameTimestampRef.current = now;
+
+      const frame: SerialFrame = {
+        ...partial,
+        id: `${now}-${Math.random().toString(36).slice(2, 8)}`,
+        timestamp: now,
+        deltaMs,
+      };
+
+      framesRef.current = [...framesRef.current.slice(-1499), frame];
+      setFrames(framesRef.current);
+
+      if (frame.direction !== 'SYS') {
+        vtRef.current.writeBytes(frame.bytes);
+        setVtScreen(vtRef.current.getSnapshot());
+      }
+
+      for (const listener of frameListenersRef.current) {
+        listener(frame);
+      }
+    },
+    []
+  );
+
+  // Transport manager setup
+  const transportRef = useRef<SerialTransportManager | null>(null);
+  if (!transportRef.current) {
+    transportRef.current = new SerialTransportManager({
+      onData: (packet) => {
+        const text = formatAsciiPrintable(packet.bytes);
+        const decodedHint = decodeProtocolHint(packet.bytes);
+        appendFrame({
+          direction: packet.direction,
+          bytes: packet.bytes,
+          text,
+          busNode: packet.busNode,
+          decodedHint,
+        });
+      },
+      onError: (message) => {
+        appendFrame({
+          direction: 'SYS',
+          bytes: [],
+          text: `Port error: ${message}`,
+        });
+      },
+      onClose: () => {
+        setIsConnected(false);
+        setActiveRepeatMacroId(null);
+        appendFrame({
+          direction: 'SYS',
+          bytes: [],
+          text: 'Serial port closed.',
+        });
+      },
+    });
+  }
+
+  const refreshPorts = useCallback(async () => {
+    if (!transportRef.current) return;
+    const list = await transportRef.current.listAvailablePorts();
+    setPorts(list);
+    if (list.length > 0 && !list.some((p) => p.id === selectedPortId)) {
+      setSelectedPortId(list[0].id);
+    }
+  }, [selectedPortId]);
+
+  useEffect(() => {
+    void refreshPorts();
+  }, [refreshPorts]);
+
+  // Clean up repeat timers & transport on unmount
+  useEffect(() => {
+    return () => {
+      if (repeatTimerRef.current) window.clearInterval(repeatTimerRef.current);
+      void transportRef.current?.disconnect();
+    };
+  }, []);
+
+  const selectedPort = ports.find((p) => p.id === selectedPortId) || ports[0] || null;
+
+  const handleSelectPort = (portId: string) => {
+    setSelectedPortId(portId);
+    const descriptor = ports.find((p) => p.id === portId);
+    if (descriptor?.simulatorProfile === 'vt100-shell') {
+      setViewMode('vt100');
+    } else if (descriptor?.simulatorProfile === 'rs485-modbus') {
+      setViewMode('packet');
+    }
+  };
+
+  const handleUpdateConfig = (partial: Partial<SerialPortConfig>) => {
+    setConfig((prev) => {
+      const next = { ...prev, ...partial };
+      if (partial.passiveMode !== undefined && isConnected) {
+        transportRef.current?.setPassiveMode(partial.passiveMode);
+        appendFrame({
+          direction: 'SYS',
+          bytes: [],
+          text: partial.passiveMode
+            ? 'Passive RS-485 listen mode enabled (TX locked, RTS/DE de-asserted).'
+            : 'Passive RS-485 listen mode disabled (TX unlocked).',
+        });
+        if (partial.passiveMode && repeatTimerRef.current) {
+          window.clearInterval(repeatTimerRef.current);
+          repeatTimerRef.current = null;
+          setActiveRepeatMacroId(null);
+        }
+      }
+      return next;
+    });
+  };
+
+  const handleConnectToggle = async () => {
+    const transport = transportRef.current;
+    if (!transport || !selectedPort) return;
+
+    if (isConnected) {
+      if (repeatTimerRef.current) {
+        window.clearInterval(repeatTimerRef.current);
+        repeatTimerRef.current = null;
+      }
+      setActiveRepeatMacroId(null);
+      await transport.disconnect();
+      setIsConnected(false);
+      appendFrame({
+        direction: 'SYS',
+        bytes: [],
+        text: `Disconnected from ${selectedPort.label}.`,
+      });
+      return;
+    }
+
+    setIsConnecting(true);
+    setLoadedSession(null);
+    try {
+      await transport.connect(selectedPort, config);
+      setIsConnected(true);
+      appendFrame({
+        direction: 'SYS',
+        bytes: [],
+        text: `Connected to ${selectedPort.label} at ${config.baudRate} ${config.dataBits}${config.parity[0].toUpperCase()}${config.stopBits}${config.passiveMode ? ' (Passive RS-485 Listen)' : ''}.`,
+      });
+    } catch (err) {
+      appendFrame({
+        direction: 'SYS',
+        bytes: [],
+        text: `Connection failed: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    } finally {
+      setIsConnecting(false);
+    }
+  };
+
+  const handleRequestWebSerial = async () => {
+    const transport = transportRef.current;
+    if (!transport) return;
+    setIsConnecting(true);
+    setLoadedSession(null);
+    try {
+      const descriptor = await transport.requestAndConnectWebSerial(config);
+      setPorts((prev) => [descriptor, ...prev.filter((p) => p.transport !== 'webserial')]);
+      setSelectedPortId(descriptor.id);
+      setIsConnected(true);
+      appendFrame({
+        direction: 'SYS',
+        bytes: [],
+        text: `Connected via Web Serial API at ${config.baudRate} bps.`,
+      });
+    } catch (err) {
+      if (err instanceof Error && err.name === 'NotFoundError') return; // User canceled picker
+      appendFrame({
+        direction: 'SYS',
+        bytes: [],
+        text: `Web Serial error: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    } finally {
+      setIsConnecting(false);
+    }
+  };
+
+  const sendBytesToPort = useCallback(
+    async (bytes: number[]) => {
+      const transport = transportRef.current;
+      if (!transport) throw new Error('Transport unavailable');
+      await transport.writeBytes(bytes);
+
+      // In VT100 mode, the remote shell echoes characters back, so avoid double-printing local echo in VT100
+      // Still log TX in packet monitor!
+      const now = Date.now();
+      const deltaMs = framesRef.current.length === 0 ? 0 : now - lastFrameTimestampRef.current;
+      lastFrameTimestampRef.current = now;
+      const frame: SerialFrame = {
+        id: `${now}-${Math.random().toString(36).slice(2, 8)}`,
+        timestamp: now,
+        deltaMs,
+        direction: 'TX',
+        bytes,
+        text: formatAsciiPrintable(bytes),
+        decodedHint: decodeProtocolHint(bytes),
+      };
+      framesRef.current = [...framesRef.current.slice(-1499), frame];
+      setFrames(framesRef.current);
+      for (const listener of frameListenersRef.current) {
+        listener(frame);
+      }
+    },
+    []
+  );
+
+  const handleClear = () => {
+    framesRef.current = [];
+    setFrames([]);
+    vtRef.current.reset();
+    setVtScreen(vtRef.current.getSnapshot());
+    setLoadedSession(null);
+  };
+
+  const handleSaveSession = (name: string, notes: string) => {
+    const targetFrames = loadedSession ? loadedSession.frames : frames;
+    const newSession: SavedSession = {
+      id: `sess-${Date.now()}`,
+      name,
+      savedAt: Date.now(),
+      config: { ...config },
+      frames: targetFrames,
+      notes: notes || undefined,
+    };
+    setSavedSessions((prev) => [newSession, ...prev]);
+    setSaveModalOpen(false);
+  };
+
+  const handleLoadSession = (session: SavedSession) => {
+    setLoadedSession(session);
+    vtRef.current.reset();
+    for (const f of session.frames) {
+      if (f.direction !== 'SYS') {
+        vtRef.current.writeBytes(f.bytes);
+      }
+    }
+    setVtScreen(vtRef.current.getSnapshot());
+  };
+
+  const handleReturnToLive = () => {
+    setLoadedSession(null);
+    vtRef.current.reset();
+    for (const f of framesRef.current) {
+      if (f.direction !== 'SYS') {
+        vtRef.current.writeBytes(f.bytes);
+      }
+    }
+    setVtScreen(vtRef.current.getSnapshot());
+  };
+
+  const handleDeleteSession = (sessionId: string) => {
+    setSavedSessions((prev) => prev.filter((s) => s.id !== sessionId));
+    if (loadedSession?.id === sessionId) {
+      handleReturnToLive();
+    }
+  };
+
+  const handleExport = (format: 'json' | 'csv' | 'txt' | 'hex') => {
+    const targetFrames = loadedSession ? loadedSession.frames : frames;
+    const baseName = (loadedSession?.name || 'baudelaire-session')
+      .toLowerCase()
+      .replace(/[^a-z0-9-_]+/g, '-');
+    const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+
+    if (format === 'json') {
+      const content = exportSessionToJson({
+        id: 'export',
+        name: loadedSession?.name || 'Live Capture Session',
+        savedAt: Date.now(),
+        config,
+        frames: targetFrames,
+      });
+      triggerFileDownload(`${baseName}-${stamp}.json`, content, 'application/json');
+    } else if (format === 'csv') {
+      triggerFileDownload(
+        `${baseName}-${stamp}.csv`,
+        exportSessionToCsv(targetFrames),
+        'text/csv;charset=utf-8'
+      );
+    } else if (format === 'txt') {
+      triggerFileDownload(
+        `${baseName}-${stamp}.txt`,
+        exportSessionToText(targetFrames, showTimestamps),
+        'text/plain;charset=utf-8'
+      );
+    } else {
+      triggerFileDownload(
+        `${baseName}-${stamp}.hex`,
+        exportSessionToHexDump(targetFrames),
+        'text/plain;charset=utf-8'
+      );
+    }
+  };
+
+  const executeMacro = useCallback(
+    async (macro: MacroItem) => {
+      if (!isConnectedRef.current || passiveModeRef.current) return;
+      let bytes: number[] = [];
+      if (macro.format === 'hex') {
+        const parsed = parseHexInput(macro.payload);
+        if (!parsed.valid || parsed.bytes.length === 0) return;
+        bytes = parsed.bytes;
+        if (macro.appendModbusCrc) {
+          const [lo, hi] = computeModbusCrc16(bytes);
+          bytes = [...bytes, lo, hi];
+        }
+      } else {
+        bytes = encodeAsciiWithLineEnding(macro.payload, macro.lineEnding);
+      }
+
+      try {
+        await sendBytesToPort(bytes);
+      } catch (err) {
+        appendFrame({
+          direction: 'SYS',
+          bytes: [],
+          text: `Macro error (${macro.name}): ${err instanceof Error ? err.message : String(err)}`,
+        });
+      }
+    },
+    [appendFrame, sendBytesToPort]
+  );
+
+  const handleToggleMacroRepeat = (macro: MacroItem) => {
+    if (repeatTimerRef.current) {
+      window.clearInterval(repeatTimerRef.current);
+      repeatTimerRef.current = null;
+    }
+
+    if (activeRepeatMacroId === macro.id) {
+      setActiveRepeatMacroId(null);
+      return;
+    }
+
+    const interval = macro.repeatIntervalMs > 0 ? macro.repeatIntervalMs : 1000;
+    setActiveRepeatMacroId(macro.id);
+    void executeMacro(macro);
+    repeatTimerRef.current = window.setInterval(() => {
+      void executeMacro(macro);
+    }, interval);
+  };
+
+  const handleAddMacro = (macro: Omit<MacroItem, 'id'>) => {
+    setMacros((prev) => [{ ...macro, id: `macro-${Date.now()}` }, ...prev]);
+  };
+
+  const handleDeleteMacro = (macroId: string) => {
+    if (activeRepeatMacroId === macroId && repeatTimerRef.current) {
+      window.clearInterval(repeatTimerRef.current);
+      repeatTimerRef.current = null;
+      setActiveRepeatMacroId(null);
+    }
+    setMacros((prev) => prev.filter((m) => m.id !== macroId));
+  };
+
+  // Scripting Engine Handlers
+  const handleRunScript = async (script: TestScript) => {
+    if (!isConnected || config.passiveMode) return;
+    scriptAbortRef.current?.abort();
+    const controller = new AbortController();
+    scriptAbortRef.current = controller;
+
+    setScriptLogs([]);
+    setScriptStatus('running');
+
+    const result = await runAutomatedTestScript(
+      script.code,
+      {
+        isConnected: () => isConnectedRef.current,
+        isPassiveMode: () => passiveModeRef.current,
+        sendBytes: sendBytesToPort,
+        getRecentFrames: () => framesRef.current,
+        subscribeFrames: (listener) => {
+          frameListenersRef.current.add(listener);
+          return () => frameListenersRef.current.delete(listener);
+        },
+        onLog: (entry) => setScriptLogs((prev) => [...prev, entry]),
+      },
+      controller.signal
+    );
+
+    if (controller.signal.aborted) {
+      setScriptStatus('aborted');
+    } else {
+      setScriptStatus(result.passed ? 'passed' : 'failed');
+    }
+  };
+
+  const handleAbortScript = () => {
+    scriptAbortRef.current?.abort();
+  };
+
+  const displayedFrames = loadedSession ? loadedSession.frames : frames;
+
+  return (
+    <div className="h-screen w-screen overflow-hidden flex flex-col bg-white dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100">
+      <TopBar
+        isConnected={isConnected}
+        isConnecting={isConnecting}
+        selectedPort={selectedPort}
+        config={config}
+        darkMode={darkMode}
+        rightPanelOpen={rightPanelOpen}
+        onToggleDarkMode={() => setDarkMode((d) => !d)}
+        onToggleRightPanel={() => setRightPanelOpen((o) => !o)}
+        onConnectToggle={() => void handleConnectToggle()}
+      />
+
+      <div className="flex-1 min-h-0 flex">
+        <LeftSidebar
+          ports={ports}
+          selectedPortId={selectedPortId}
+          config={config}
+          isConnected={isConnected}
+          webSerialSupported={transportRef.current?.isWebSerialAvailable() ?? false}
+          electronAvailable={transportRef.current?.isElectronAvailable() ?? false}
+          savedSessions={savedSessions}
+          activeLoadedSessionId={loadedSession?.id ?? null}
+          onSelectPort={handleSelectPort}
+          onRefreshPorts={() => void refreshPorts()}
+          onRequestWebSerial={() => void handleRequestWebSerial()}
+          onUpdateConfig={handleUpdateConfig}
+          onLoadSession={handleLoadSession}
+          onDeleteSession={handleDeleteSession}
+        />
+
+        <TerminalViewport
+          frames={displayedFrames}
+          vtScreen={vtScreen}
+          viewMode={viewMode}
+          autoScroll={autoScroll}
+          showTimestamps={showTimestamps}
+          passiveMode={config.passiveMode}
+          isConnected={isConnected}
+          loadedSessionName={loadedSession?.name ?? null}
+          onSetViewMode={setViewMode}
+          onToggleAutoScroll={() => setAutoScroll((a) => !a)}
+          onToggleTimestamps={() => setShowTimestamps((t) => !t)}
+          onDisablePassiveMode={() => handleUpdateConfig({ passiveMode: false })}
+          onClear={handleClear}
+          onOpenSaveModal={() => setSaveModalOpen(true)}
+          onExport={handleExport}
+          onSendBytes={sendBytesToPort}
+          onConnectClick={() => void handleConnectToggle()}
+          onReturnToLive={handleReturnToLive}
+        />
+
+        {rightPanelOpen && (
+          <RightPanel
+            macros={macros}
+            activeRepeatMacroId={activeRepeatMacroId}
+            isConnected={isConnected}
+            passiveMode={config.passiveMode}
+            scripts={scripts}
+            selectedScriptId={selectedScriptId}
+            scriptLogs={scriptLogs}
+            scriptStatus={scriptStatus}
+            onRunMacro={(m) => void executeMacro(m)}
+            onToggleMacroRepeat={handleToggleMacroRepeat}
+            onAddMacro={handleAddMacro}
+            onDeleteMacro={handleDeleteMacro}
+            onSelectScript={setSelectedScriptId}
+            onUpdateScriptCode={(id, code) =>
+              setScripts((prev) =>
+                prev.map((s) => (s.id === id ? { ...s, code, updatedAt: Date.now() } : s))
+              )
+            }
+            onCreateScript={(name) => {
+              const created: TestScript = {
+                id: `script-${Date.now()}`,
+                name,
+                description: 'Custom test script',
+                updatedAt: Date.now(),
+                code: `// ${name}\nport.log("Running ${name}...");\nawait port.sendHex("01 03 00 00 00 02", true);\nconst rx = await port.waitForHex("01 03", 2000);\nport.assert(rx.length > 0, "Received device reply");\n`,
+              };
+              setScripts((prev) => [created, ...prev]);
+              setSelectedScriptId(created.id);
+            }}
+            onDeleteScript={(id) => {
+              setScripts((prev) => {
+                const next = prev.filter((s) => s.id !== id);
+                if (selectedScriptId === id && next[0]) {
+                  setSelectedScriptId(next[0].id);
+                }
+                return next;
+              });
+            }}
+            onRunScript={(script) => void handleRunScript(script)}
+            onAbortScript={handleAbortScript}
+            onClearScriptLogs={() => {
+              setScriptLogs([]);
+              setScriptStatus('idle');
+            }}
+          />
+        )}
+      </div>
+
+      {saveModalOpen && (
+        <SaveSessionModal
+          frameCount={displayedFrames.length}
+          defaultName={`${selectedPort?.label.split('·')[0].trim() || 'Session'} · ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`}
+          onSave={handleSaveSession}
+          onClose={() => setSaveModalOpen(false)}
+        />
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,6 @@
+{
+  "name": "SerialBus Studio",
+  "description": "Electron and Web Serial port terminal with RS-485 passive bus monitoring, hex command composer, VT100 terminal emulation, macros, and automated test scripting.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

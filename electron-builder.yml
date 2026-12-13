@@ -1,0 +1,31 @@
+appId: dev.baudelaire.terminal
+productName: Baudelaire
+directories:
+  output: release
+files:
+  - dist/**/*
+  - dist-electron/**/*
+  - package.json
+asar: true
+npmRebuild: true
+linux:
+  category: Development
+  synopsis: Serial Port Terminal & RS-485 Analyzer
+  target:
+    - target: AppImage
+      arch:
+        - x64
+    - target: deb
+      arch:
+        - x64
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
