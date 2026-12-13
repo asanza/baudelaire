@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   ArrowDown,
   BookmarkPlus,
@@ -48,6 +48,7 @@ interface TerminalViewportProps {
   onSendBytes: (bytes: number[], labelHint?: string) => Promise<void>;
   onConnectClick: () => void;
   onReturnToLive: () => void;
+  plotterNode?: ReactNode;
 }
 
 const DIRECTION_STYLES: Record<FrameDirection, string> = {
@@ -76,6 +77,7 @@ export function TerminalViewport({
   onSendBytes,
   onConnectClick,
   onReturnToLive,
+  plotterNode,
 }: TerminalViewportProps) {
   const [directionFilter, setDirectionFilter] = useState<'ALL' | 'RX' | 'TX' | 'BUS'>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
@@ -267,133 +269,150 @@ export function TerminalViewport({
             >
               VT100 Terminal
             </button>
+            <button
+              type="button"
+              onClick={() => onSetViewMode('plotter')}
+              className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                viewMode === 'plotter'
+                  ? 'bg-white dark:bg-[#161E2E] text-slate-900 dark:text-slate-100 shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+              }`}
+            >
+              Plotter
+            </button>
           </div>
 
-          <button
-            type="button"
-            onClick={onToggleTimestamps}
-            aria-pressed={showTimestamps}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-              showTimestamps
-                ? 'border-sky-500/50 bg-sky-50 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300'
-                : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131A27] text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-            }`}
-          >
-            <Clock className="w-3.5 h-3.5" />
-            Timestamps
-          </button>
+          {viewMode !== 'plotter' && (
+            <>
+              <button
+                type="button"
+                onClick={onToggleTimestamps}
+                aria-pressed={showTimestamps}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  showTimestamps
+                    ? 'border-sky-500/50 bg-sky-50 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300'
+                    : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131A27] text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                }`}
+              >
+                <Clock className="w-3.5 h-3.5" />
+                Timestamps
+              </button>
 
-          <button
-            type="button"
-            onClick={onToggleAutoScroll}
-            aria-pressed={autoScroll}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-              autoScroll
-                ? 'border-sky-500/50 bg-sky-50 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300'
-                : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131A27] text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-            }`}
-          >
-            <ArrowDown className="w-3.5 h-3.5" />
-            Auto-scroll
-          </button>
+              <button
+                type="button"
+                onClick={onToggleAutoScroll}
+                aria-pressed={autoScroll}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  autoScroll
+                    ? 'border-sky-500/50 bg-sky-50 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300'
+                    : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131A27] text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                }`}
+              >
+                <ArrowDown className="w-3.5 h-3.5" />
+                Auto-scroll
+              </button>
+            </>
+          )}
         </div>
 
         {/* Right: Filter + Save / Export / Clear */}
-        <div className="flex items-center gap-2">
-          {viewMode === 'packet' && (
-            <div className="relative">
-              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Filter hex or ASCII..."
-                className="w-40 lg:w-48 pl-8 pr-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131A27] text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-500/40"
-              />
-            </div>
-          )}
+        {viewMode !== 'plotter' && (
+          <div className="flex items-center gap-2">
+            {viewMode === 'packet' && (
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Filter hex or ASCII..."
+                  className="w-40 lg:w-48 pl-8 pr-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131A27] text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-500/40"
+                />
+              </div>
+            )}
 
-          <button
-            type="button"
-            onClick={onOpenSaveModal}
-            disabled={frames.length === 0}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131A27] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
-          >
-            <BookmarkPlus className="w-3.5 h-3.5" />
-            Save Session
-          </button>
-
-          <div className="relative" ref={exportMenuRef}>
             <button
               type="button"
-              onClick={() => setExportMenuOpen((prev) => !prev)}
+              onClick={onOpenSaveModal}
               disabled={frames.length === 0}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131A27] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
             >
-              <Download className="w-3.5 h-3.5" />
-              Export
+              <BookmarkPlus className="w-3.5 h-3.5" />
+              Save Session
             </button>
 
-            {exportMenuOpen && (
-              <div className="absolute right-0 mt-1.5 w-44 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131A27] shadow-lg py-1 z-30">
-                <button
-                  type="button"
-                  onClick={() => {
-                    onExport('json');
-                    setExportMenuOpen(false);
-                  }}
-                  className="w-full text-left px-3 py-2 text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-                >
-                  JSON Structured (.json)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onExport('csv');
-                    setExportMenuOpen(false);
-                  }}
-                  className="w-full text-left px-3 py-2 text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-                >
-                  CSV Table (.csv)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onExport('txt');
-                    setExportMenuOpen(false);
-                  }}
-                  className="w-full text-left px-3 py-2 text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-                >
-                  Plain ASCII Log (.txt)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onExport('hex');
-                    setExportMenuOpen(false);
-                  }}
-                  className="w-full text-left px-3 py-2 text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-                >
-                  Formatted Hex Dump (.hex)
-                </button>
-              </div>
-            )}
-          </div>
+            <div className="relative" ref={exportMenuRef}>
+              <button
+                type="button"
+                onClick={() => setExportMenuOpen((prev) => !prev)}
+                disabled={frames.length === 0}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131A27] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Export
+              </button>
 
-          <button
-            type="button"
-            onClick={onClear}
-            title="Clear terminal buffer"
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131A27] text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Eraser className="w-3.5 h-3.5" />
-            Clear
-          </button>
-        </div>
+              {exportMenuOpen && (
+                <div className="absolute right-0 mt-1.5 w-44 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131A27] shadow-lg py-1 z-30">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onExport('json');
+                      setExportMenuOpen(false);
+                    }}
+                    className="w-full text-left px-3 py-2 text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                  >
+                    JSON Structured (.json)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onExport('csv');
+                      setExportMenuOpen(false);
+                    }}
+                    className="w-full text-left px-3 py-2 text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                  >
+                    CSV Table (.csv)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onExport('txt');
+                      setExportMenuOpen(false);
+                    }}
+                    className="w-full text-left px-3 py-2 text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                  >
+                    Plain ASCII Log (.txt)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onExport('hex');
+                      setExportMenuOpen(false);
+                    }}
+                    className="w-full text-left px-3 py-2 text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                  >
+                    Formatted Hex Dump (.hex)
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={onClear}
+              title="Clear terminal buffer"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131A27] text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Eraser className="w-3.5 h-3.5" />
+              Clear
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Sub-bar when viewing an archived session or direction filters */}
-      {(loadedSessionName || viewMode === 'packet') && (
+      {viewMode !== 'plotter' && (loadedSessionName || viewMode === 'packet' || viewMode === 'vt100') && (
         <div className="px-4 py-1.5 border-b border-slate-200 dark:border-slate-800/80 bg-white dark:bg-[#0B0F17] flex items-center justify-between gap-4 text-xs">
           {viewMode === 'packet' ? (
             <div className="flex items-center gap-1">
@@ -440,7 +459,9 @@ export function TerminalViewport({
 
       {/* Primary Viewport Body */}
       <div className="flex-1 min-h-0 relative flex flex-col">
-        {viewMode === 'packet' ? (
+        {viewMode === 'plotter' ? (
+          plotterNode
+        ) : viewMode === 'packet' ? (
           <div
             ref={scrollContainerRef}
             className="flex-1 overflow-y-auto font-mono text-xs divide-y divide-slate-100 dark:divide-slate-800/60"
@@ -597,7 +618,7 @@ export function TerminalViewport({
         )}
 
         {/* Resume auto-scroll floating button when paused */}
-        {!autoScroll && (
+        {viewMode !== 'plotter' && !autoScroll && (
           <button
             type="button"
             onClick={scrollToBottom}

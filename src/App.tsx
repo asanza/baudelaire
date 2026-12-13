@@ -1,11 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { LeftSidebar } from './components/LeftSidebar';
+import { PlotConfigModal } from './components/PlotConfigModal';
+import { PlotterViewport } from './components/PlotterViewport';
 import { RightPanel } from './components/RightPanel';
 import { SaveSessionModal } from './components/SaveSessionModal';
 import { TerminalViewport } from './components/TerminalViewport';
 import { TopBar } from './components/TopBar';
+import { DEFAULT_PLOT_PROFILES } from './data/plotPresets';
 import { DEFAULT_MACROS, DEFAULT_TEST_SCRIPTS } from './data/presets';
 import { SerialTransportManager } from './services/serialTransport';
+import type { PlotProfile, PlotSamplePoint, PlotXAxisMode } from './types/plotter';
 import type {
   MacroItem,
   PortDescriptor,
@@ -17,6 +21,12 @@ import type {
   TerminalViewMode,
   TestScript,
 } from './types/serial';
+import {
+  autoDetectProfileFromSamples,
+  decodeFramedPacket,
+  StreamFramer,
+  type FramedPacket,
+} from './utils/plotEngine';
 import { runAutomatedTestScript } from './utils/scriptRunner';
 import {
   computeModbusCrc16,
@@ -37,6 +47,7 @@ const STORAGE_KEYS = {
   macros: 'serialbus.macros',
   scripts: 'serialbus.scripts',
   sessions: 'serialbus.sessions',
+  plotProfiles: 'serialbus.plotProfiles',
 };
 
 const INITIAL_CONFIG: SerialPortConfig = {
@@ -107,12 +118,36 @@ export default function App() {
   const [scriptStatus, setScriptStatus] = useState<ScriptRunStatus>('idle');
   const scriptAbortRef = useRef<AbortController | null>(null);
 
-  // Frame refs & subscribers for async test scripts
+  // Plotter State
+  const [plotProfiles, setPlotProfiles] = useState<PlotProfile[]>(() =>
+    readStorage<PlotProfile[]>(STORAGE_KEYS.plotProfiles, DEFAULT_PLOT_PROFILES)
+  );
+  const [activePlotProfileId, setActivePlotProfileId] = useState<string>(
+    () =>
+      readStorage<PlotProfile[]>(STORAGE_KEYS.plotProfiles, DEFAULT_PLOT_PROFILES)[0]?.id ??
+      DEFAULT_PLOT_PROFILES[0].id
+  );
+  const [plotSamples, setPlotSamples] = useState<PlotSamplePoint[]>([]);
+  const [plotPaused, setPlotPaused] = useState(false);
+  const [plotXAxisMode, setPlotXAxisMode] = useState<PlotXAxisMode>('samples');
+  const [plotSampleWindow, setPlotSampleWindow] = useState(250);
+  const [plotTimeWindowSec, setPlotTimeWindowSec] = useState(30);
+  const [plotConfigOpen, setPlotConfigOpen] = useState(false);
+
+  const activePlotProfile =
+    plotProfiles.find((p) => p.id === activePlotProfileId) ||
+    plotProfiles[0] ||
+    DEFAULT_PLOT_PROFILES[0];
+
+  // Frame refs & subscribers for async test scripts & plotter
   const lastFrameTimestampRef = useRef<number>(Date.now());
   const framesRef = useRef<SerialFrame[]>([]);
   const frameListenersRef = useRef<Set<(frame: SerialFrame) => void>>(new Set());
   const isConnectedRef = useRef(isConnected);
   const passiveModeRef = useRef(config.passiveMode);
+  const activePlotProfileRef = useRef(activePlotProfile);
+  const plotPausedRef = useRef(plotPaused);
+  const plotSampleIndexRef = useRef(0);
 
   useEffect(() => {
     isConnectedRef.current = isConnected;
@@ -121,6 +156,14 @@ export default function App() {
   useEffect(() => {
     passiveModeRef.current = config.passiveMode;
   }, [config.passiveMode]);
+
+  useEffect(() => {
+    activePlotProfileRef.current = activePlotProfile;
+  }, [activePlotProfile]);
+
+  useEffect(() => {
+    plotPausedRef.current = plotPaused;
+  }, [plotPaused]);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
@@ -138,6 +181,28 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem(STORAGE_KEYS.sessions, JSON.stringify(savedSessions));
   }, [savedSessions]);
+
+  useEffect(() => {
+    localStorage.setItem(STORAGE_KEYS.plotProfiles, JSON.stringify(plotProfiles));
+  }, [plotProfiles]);
+
+  const processFramedPlotPacket = useCallback((packet: FramedPacket) => {
+    if (plotPausedRef.current) return;
+    const decoded = decodeFramedPacket(packet.bytes, activePlotProfileRef.current.decoder);
+    if (!decoded) return;
+    plotSampleIndexRef.current += 1;
+    const pt: PlotSamplePoint = {
+      sampleIndex: plotSampleIndexRef.current,
+      timestamp: packet.timestamp,
+      values: decoded,
+    };
+    setPlotSamples((prev) => [...prev.slice(-3999), pt]);
+  }, []);
+
+  const plotFramerRef = useRef<StreamFramer | null>(null);
+  if (!plotFramerRef.current) {
+    plotFramerRef.current = new StreamFramer(activePlotProfile.framing, processFramedPlotPacket);
+  }
 
   const appendFrame = useCallback(
     (partial: Omit<SerialFrame, 'id' | 'timestamp' | 'deltaMs'>) => {
@@ -160,11 +225,18 @@ export default function App() {
         setVtScreen(vtRef.current.getSnapshot());
       }
 
+      if ((frame.direction === 'RX' || frame.direction === 'BUS') && plotFramerRef.current) {
+        const packets = plotFramerRef.current.pushBytes(frame.bytes, frame.timestamp);
+        for (const pkt of packets) {
+          processFramedPlotPacket(pkt);
+        }
+      }
+
       for (const listener of frameListenersRef.current) {
         listener(frame);
       }
     },
-    []
+    [processFramedPlotPacket]
   );
 
   // Transport manager setup
@@ -214,10 +286,11 @@ export default function App() {
     void refreshPorts();
   }, [refreshPorts]);
 
-  // Clean up repeat timers & transport on unmount
+  // Clean up repeat timers, framer & transport on unmount
   useEffect(() => {
     return () => {
       if (repeatTimerRef.current) window.clearInterval(repeatTimerRef.current);
+      plotFramerRef.current?.reset();
       void transportRef.current?.disconnect();
     };
   }, []);
@@ -229,6 +302,14 @@ export default function App() {
     const descriptor = ports.find((p) => p.id === portId);
     if (descriptor?.simulatorProfile === 'vt100-shell') {
       setViewMode('vt100');
+    } else if (descriptor?.simulatorProfile === 'telemetry-stream') {
+      setViewMode('plotter');
+      if (plotProfiles.some((p) => p.id === 'preset-space-3ch')) {
+        setActivePlotProfileId('preset-space-3ch');
+        plotFramerRef.current?.setConfig(
+          (plotProfiles.find((p) => p.id === 'preset-space-3ch') ?? DEFAULT_PLOT_PROFILES[0]).framing
+        );
+      }
     } else if (descriptor?.simulatorProfile === 'rs485-modbus') {
       setViewMode('packet');
     }
@@ -358,8 +439,109 @@ export default function App() {
     setFrames([]);
     vtRef.current.reset();
     setVtScreen(vtRef.current.getSnapshot());
+    plotFramerRef.current?.reset();
     setLoadedSession(null);
   };
+
+  // Sync framer when active plot profile changes
+  const handleSelectPlotProfile = (profileId: string) => {
+    setActivePlotProfileId(profileId);
+    const found = plotProfiles.find((p) => p.id === profileId);
+    if (found) {
+      plotFramerRef.current?.setConfig(found.framing);
+    }
+    setPlotSamples([]);
+    plotSampleIndexRef.current = 0;
+  };
+
+  const handleSavePlotProfile = (updated: PlotProfile, createNew = false) => {
+    if (createNew) {
+      setPlotProfiles((prev) => [updated, ...prev]);
+      setActivePlotProfileId(updated.id);
+    } else {
+      setPlotProfiles((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+    }
+    plotFramerRef.current?.setConfig(updated.framing);
+    setPlotSamples([]);
+    plotSampleIndexRef.current = 0;
+    setPlotConfigOpen(false);
+  };
+
+  const handleAutoDetectPlot = () => {
+    const recentBytes = framesRef.current
+      .filter((f) => f.direction === 'RX' || f.direction === 'BUS')
+      .slice(-15)
+      .map((f) => f.bytes);
+    const detected = autoDetectProfileFromSamples(recentBytes);
+    if (!detected) {
+      appendFrame({
+        direction: 'SYS',
+        bytes: [],
+        text: 'Plot Auto-Detect: no recognizable numeric, JSON, COBS, or Modbus RTU frames found in recent traffic.',
+      });
+      return;
+    }
+
+    setPlotProfiles((prev) => [detected, ...prev]);
+    setActivePlotProfileId(detected.id);
+    plotFramerRef.current?.setConfig(detected.framing);
+
+    // Replay recent frames through the newly detected framer/decoder for instant preview
+    const replayFramer = new StreamFramer(detected.framing);
+    const replayedPoints: PlotSamplePoint[] = [];
+    let idx = 0;
+    for (const f of framesRef.current.slice(-150)) {
+      if (f.direction !== 'RX' && f.direction !== 'BUS') continue;
+      const pkts = replayFramer.pushBytes(f.bytes, f.timestamp);
+      for (const pkt of pkts) {
+        const vals = decodeFramedPacket(pkt.bytes, detected.decoder);
+        if (vals) {
+          idx++;
+          replayedPoints.push({ sampleIndex: idx, timestamp: pkt.timestamp, values: vals });
+        }
+      }
+    }
+    plotSampleIndexRef.current = idx;
+    setPlotSamples(replayedPoints);
+  };
+
+  // Periodic Poll timer for Plotter profiles configured with acquisition.mode === 'poll'
+  useEffect(() => {
+    if (
+      viewMode !== 'plotter' ||
+      !isConnected ||
+      config.passiveMode ||
+      activePlotProfile.acquisition.mode !== 'poll'
+    ) {
+      return;
+    }
+
+    const pollCfg = activePlotProfile.acquisition;
+    const sendPoll = () => {
+      if (!isConnectedRef.current || passiveModeRef.current) return;
+      let bytes: number[] = [];
+      if (pollCfg.tx.format === 'hex') {
+        const parsed = parseHexInput(pollCfg.tx.payload);
+        if (!parsed.valid || parsed.bytes.length === 0) return;
+        bytes = parsed.bytes;
+        if (pollCfg.tx.appendModbusCrc) {
+          const [lo, hi] = computeModbusCrc16(bytes);
+          bytes = [...bytes, lo, hi];
+        }
+      } else {
+        bytes = encodeAsciiWithLineEnding(pollCfg.tx.payload, pollCfg.tx.lineEnding || 'cr');
+      }
+      void sendBytesToPort(bytes).catch(() => {});
+    };
+
+    const intervalMs = Math.max(50, pollCfg.intervalMs || 400);
+    const t0 = window.setTimeout(sendPoll, 80);
+    const timer = window.setInterval(sendPoll, intervalMs);
+    return () => {
+      window.clearTimeout(t0);
+      window.clearInterval(timer);
+    };
+  }, [viewMode, isConnected, config.passiveMode, activePlotProfile, sendBytesToPort]);
 
   const handleSaveSession = (name: string, notes: string) => {
     const targetFrames = loadedSession ? loadedSession.frames : frames;
@@ -592,6 +774,48 @@ export default function App() {
           onSendBytes={sendBytesToPort}
           onConnectClick={() => void handleConnectToggle()}
           onReturnToLive={handleReturnToLive}
+          plotterNode={
+            <PlotterViewport
+              profiles={plotProfiles}
+              activeProfile={activePlotProfile}
+              samples={plotSamples}
+              xAxisMode={plotXAxisMode}
+              sampleWindow={plotSampleWindow}
+              timeWindowSec={plotTimeWindowSec}
+              paused={plotPaused}
+              isConnected={isConnected}
+              passiveMode={config.passiveMode}
+              darkMode={darkMode}
+              onSelectProfile={handleSelectPlotProfile}
+              onOpenConfig={() => setPlotConfigOpen(true)}
+              onAutoDetect={handleAutoDetectPlot}
+              onSetXAxisMode={setPlotXAxisMode}
+              onSetSampleWindow={setPlotSampleWindow}
+              onSetTimeWindowSec={setPlotTimeWindowSec}
+              onTogglePause={() => setPlotPaused((p) => !p)}
+              onToggleChannelVisible={(chId) => {
+                setPlotProfiles((prev) =>
+                  prev.map((p) => {
+                    if (p.id !== activePlotProfile.id) return p;
+                    return {
+                      ...p,
+                      decoder: {
+                        ...p.decoder,
+                        channels: p.decoder.channels.map((c) =>
+                          c.id === chId ? { ...c, visible: c.visible === false } : c
+                        ),
+                      } as PlotProfile['decoder'],
+                    };
+                  })
+                );
+              }}
+              onClearPlot={() => {
+                setPlotSamples([]);
+                plotSampleIndexRef.current = 0;
+              }}
+              onConnectClick={() => void handleConnectToggle()}
+            />
+          }
         />
 
         {rightPanelOpen && (
@@ -650,6 +874,17 @@ export default function App() {
           defaultName={`${selectedPort?.label.split('·')[0].trim() || 'Session'} · ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`}
           onSave={handleSaveSession}
           onClose={() => setSaveModalOpen(false)}
+        />
+      )}
+
+      {plotConfigOpen && (
+        <PlotConfigModal
+          profile={activePlotProfile}
+          latestFrame={
+            [...frames].reverse().find((f) => f.direction === 'RX' || f.direction === 'BUS') ?? null
+          }
+          onSave={handleSavePlotProfile}
+          onClose={() => setPlotConfigOpen(false)}
         />
       )}
     </div>

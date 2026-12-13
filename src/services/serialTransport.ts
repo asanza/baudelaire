@@ -86,6 +86,13 @@ export class SerialTransportManager {
         simulatorProfile: 'vt100-shell',
       },
       {
+        id: 'sim://telemetry-stream',
+        label: '/dev/ttyACM1 · 3-Ch Sensor Stream (Sim)',
+        manufacturer: 'Virtual Space-Delimited IMU / ADC Stream',
+        transport: 'simulator',
+        simulatorProfile: 'telemetry-stream',
+      },
+      {
         id: 'sim://loopback',
         label: '/dev/ttyS0 · Loopback Test Port (Sim)',
         manufacturer: 'Virtual TX->RX Loopback',
@@ -353,6 +360,25 @@ export class SerialTransportManager {
         });
       }, 140);
       this.simTimers.push(bootTimer);
+    } else if (profile === 'telemetry-stream') {
+      let tick = 0;
+      const encoder = new TextEncoder();
+      const emitSample = () => {
+        if (this.activeKind !== 'simulator' || this.simProfile !== 'telemetry-stream') return;
+        tick++;
+        const t = tick * 0.14;
+        const ch1 = (12.0 + Math.sin(t) * 2.4 + (Math.random() - 0.5) * 0.25).toFixed(2);
+        const ch2 = (5.0 + Math.cos(t * 0.7) * 1.6 + (Math.random() - 0.5) * 0.15).toFixed(2);
+        const ch3 = (24.5 + Math.sin(t * 0.25) * 0.9 + (Math.random() - 0.5) * 0.08).toFixed(2);
+        const line = `${ch1} ${ch2} ${ch3}\r\n`;
+        this.callbacks.onData({
+          bytes: Array.from(encoder.encode(line)),
+          direction: 'RX',
+        });
+      };
+      const t0 = window.setTimeout(emitSample, 120);
+      const interval = window.setInterval(emitSample, 120);
+      this.simTimers.push(t0, interval);
     }
   }
 
