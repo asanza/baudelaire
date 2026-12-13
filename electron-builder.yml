@@ -9,6 +9,7 @@ files:
 asar: true
 npmRebuild: true
 linux:
+  icon: electron/icon.png
   category: Development
   synopsis: Serial Port Terminal & RS-485 Analyzer
   target:
@@ -19,6 +20,7 @@ linux:
       arch:
         - x64
 win:
+  icon: electron/icon.ico
   target:
     - target: nsis
       arch:

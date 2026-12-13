@@ -8,7 +8,7 @@
     "start": "node electron/start.mjs",
     "dev": "vite --port=3000 --host=0.0.0.0",
     "build": "vite build",
-    "build:electron": "tsc -p electron/tsconfig.json && node -e \"require('fs').writeFileSync('dist-electron/package.json', JSON.stringify({type:'commonjs'}))\"",
+    "build:electron": "tsc -p electron/tsconfig.json && node -e \"const fs=require('fs');fs.writeFileSync('dist-electron/package.json',JSON.stringify({type:'commonjs'}));fs.copyFileSync('electron/icon.png','dist-electron/icon.png')\"",
     "dist:linux": "node electron/start.mjs --build-only && electron-builder --linux",
     "dist:win": "node electron/start.mjs --build-only && electron-builder --win",
     "preview": "vite preview",

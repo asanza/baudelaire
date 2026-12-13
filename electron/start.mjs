@@ -1,4 +1,5 @@
 import { execFileSync, spawn } from 'node:child_process';
+import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -30,6 +31,26 @@ function ensureElectronInstalled() {
   }
 }
 
+function getElectronArgs(electronBin) {
+  const args = [];
+  if (process.platform === 'linux') {
+    // Unpackaged node_modules/electron/dist/chrome-sandbox is usually not root-owned 4755.
+    // Pass --no-sandbox when SUID helper is unconfigured so desktop dev launch succeeds.
+    const sandboxPath = path.join(path.dirname(String(electronBin)), 'chrome-sandbox');
+    try {
+      const stat = fs.statSync(sandboxPath);
+      const isRootOwnedSetuid = stat.uid === 0 && (stat.mode & 0o4000) !== 0;
+      if (!isRootOwnedSetuid) {
+        args.push('--no-sandbox');
+      }
+    } catch {
+      args.push('--no-sandbox');
+    }
+  }
+  args.push('.');
+  return args;
+}
+
 const electronBin = buildOnly ? null : ensureElectronInstalled();
 
 console.log('Building Baudelaire web assets for Electron...');
@@ -44,7 +65,7 @@ if (buildOnly) {
 
 console.log('Starting Baudelaire desktop app...');
 
-const child = spawn(String(electronBin), ['.'], {
+const child = spawn(String(electronBin), getElectronArgs(electronBin), {
   cwd: rootDir,
   stdio: 'inherit',
   env: { ...process.env },

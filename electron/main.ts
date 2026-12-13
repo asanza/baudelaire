@@ -8,6 +8,7 @@
  * and enforces hardware RTS/DE control for Passive RS-485 Bus Monitoring.
  */
 import { app, BrowserWindow, ipcMain } from 'electron';
+import fs from 'fs';
 import path from 'path';
 
 // Dynamic import type placeholder for serialport in desktop builds
@@ -24,9 +25,13 @@ let mainWindow: BrowserWindow | null = null;
 let activePort: SerialPortInstance | null = null;
 let isPassiveMode = false;
 
+app.setName('Baudelaire');
+
 function createWindow() {
+  const iconPath = path.join(__dirname, 'icon.png');
   mainWindow = new BrowserWindow({
     title: 'Baudelaire',
+    icon: fs.existsSync(iconPath) ? iconPath : undefined,
     width: 1440,
     height: 900,
     minWidth: 1100,
