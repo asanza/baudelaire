@@ -5,11 +5,12 @@
   "type": "module",
   "main": "dist-electron/main.js",
   "scripts": {
+    "start": "node electron/start.mjs",
     "dev": "vite --port=3000 --host=0.0.0.0",
     "build": "vite build",
     "build:electron": "tsc -p electron/tsconfig.json && node -e \"require('fs').writeFileSync('dist-electron/package.json', JSON.stringify({type:'commonjs'}))\"",
-    "dist:linux": "ELECTRON_BUILD=true npm run build && npm run build:electron && electron-builder --linux",
-    "dist:win": "ELECTRON_BUILD=true npm run build && npm run build:electron && electron-builder --win",
+    "dist:linux": "node electron/start.mjs --build-only && electron-builder --linux",
+    "dist:win": "node electron/start.mjs --build-only && electron-builder --win",
     "preview": "vite preview",
     "clean": "rm -rf dist dist-electron release server.js",
     "lint": "tsc --noEmit"
