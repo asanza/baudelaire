@@ -48,6 +48,9 @@ function getElectronArgs(electronBin) {
     }
   }
   args.push('.');
+  if (process.argv.includes('--dev')) {
+    args.push('--dev');
+  }
   return args;
 }
 

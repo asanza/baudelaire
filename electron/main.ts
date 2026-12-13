@@ -7,7 +7,7 @@
  * This process manages native OS serial ports (RS-232, USB-UART, RS-485 adapters)
  * and enforces hardware RTS/DE control for Passive RS-485 Bus Monitoring.
  */
-import { app, BrowserWindow, ipcMain } from 'electron';
+import { app, BrowserWindow, ipcMain, Menu } from 'electron';
 import fs from 'fs';
 import path from 'path';
 
@@ -25,6 +25,11 @@ let mainWindow: BrowserWindow | null = null;
 let activePort: SerialPortInstance | null = null;
 let isPassiveMode = false;
 
+const isDevMode =
+  process.argv.includes('--dev') ||
+  process.env.BAUDELAIRE_DEV === '1' ||
+  Boolean(process.env.VITE_DEV_SERVER_URL);
+
 app.setName('Baudelaire');
 
 function createWindow() {
@@ -37,13 +42,17 @@ function createWindow() {
     minWidth: 1100,
     minHeight: 700,
     backgroundColor: '#0B0F17',
-    titleBarStyle: 'hiddenInset',
+    autoHideMenuBar: true,
+    titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
     },
   });
+
+  mainWindow.removeMenu();
+  mainWindow.setMenuBarVisibility(false);
 
   if (process.env.VITE_DEV_SERVER_URL) {
     mainWindow.loadURL(process.env.VITE_DEV_SERVER_URL);
@@ -53,6 +62,7 @@ function createWindow() {
 }
 
 app.whenReady().then(() => {
+  Menu.setApplicationMenu(null);
   createWindow();
 
   app.on('activate', () => {
@@ -81,6 +91,8 @@ interface OpenPortPayload {
   passiveMode: boolean;
   rs485DeControl: boolean;
 }
+
+ipcMain.handle('app:isDev', () => isDevMode);
 
 ipcMain.handle('serial:list', async () => {
   const { SerialPort } = await import('serialport');

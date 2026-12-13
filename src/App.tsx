@@ -277,7 +277,9 @@ export default function App() {
     if (!transportRef.current) return;
     const list = await transportRef.current.listAvailablePorts();
     setPorts(list);
-    if (list.length > 0 && !list.some((p) => p.id === selectedPortId)) {
+    if (list.length === 0) {
+      setSelectedPortId('');
+    } else if (!list.some((p) => p.id === selectedPortId)) {
       setSelectedPortId(list[0].id);
     }
   }, [selectedPortId]);

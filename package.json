@@ -6,6 +6,7 @@
   "main": "dist-electron/main.js",
   "scripts": {
     "start": "node electron/start.mjs",
+    "start:dev": "node electron/start.mjs --dev",
     "dev": "vite --port=3000 --host=0.0.0.0",
     "build": "vite build",
     "build:electron": "tsc -p electron/tsconfig.json && node -e \"const fs=require('fs');fs.writeFileSync('dist-electron/package.json',JSON.stringify({type:'commonjs'}));fs.copyFileSync('electron/icon.png','dist-electron/icon.png')\"",

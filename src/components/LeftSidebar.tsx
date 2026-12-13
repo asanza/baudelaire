@@ -100,19 +100,24 @@ export function LeftSidebar({
           </label>
           <select
             id="port-select"
-            value={selectedPortId}
+            value={ports.length === 0 ? '' : selectedPortId}
             onChange={(e) => onSelectPort(e.target.value)}
-            disabled={isConnected}
+            disabled={isConnected || ports.length === 0}
             className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131A27] px-2.5 py-2 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500/40 disabled:opacity-60"
           >
-            {ports.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.label}
-              </option>
-            ))}
+            {ports.length === 0 ? (
+              <option value="">No serial ports detected</option>
+            ) : (
+              ports.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.label}
+                </option>
+              ))
+            )}
           </select>
           <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-snug">
-            {ports.find((p) => p.id === selectedPortId)?.manufacturer ?? 'Select a serial interface'}
+            {ports.find((p) => p.id === selectedPortId)?.manufacturer ??
+              'Connect a USB-Serial/RS-485 adapter and click refresh'}
           </p>
         </div>
 

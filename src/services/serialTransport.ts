@@ -69,43 +69,27 @@ export class SerialTransportManager {
     return typeof navigator !== 'undefined' && 'serial' in navigator;
   }
 
+  public async isDevMode(): Promise<boolean> {
+    if (this.isElectronAvailable() && window.electronSerial?.isDevMode) {
+      try {
+        return await window.electronSerial.isDevMode();
+      } catch {
+        return false;
+      }
+    }
+    const hasQueryDev =
+      typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('dev');
+    return Boolean(import.meta.env.DEV || hasQueryDev);
+  }
+
   public async listAvailablePorts(): Promise<PortDescriptor[]> {
-    const ports: PortDescriptor[] = [
-      {
-        id: 'sim://rs485-modbus',
-        label: '/dev/ttyUSB0 · RS-485 Field Bus (Sim)',
-        manufacturer: 'Virtual RS-485 Multi-Drop (3 Nodes)',
-        transport: 'simulator',
-        simulatorProfile: 'rs485-modbus',
-      },
-      {
-        id: 'sim://vt100-shell',
-        label: '/dev/ttyACM0 · STM32 VT100 Console (Sim)',
-        manufacturer: 'Virtual ANSI/VT100 RTOS Target',
-        transport: 'simulator',
-        simulatorProfile: 'vt100-shell',
-      },
-      {
-        id: 'sim://telemetry-stream',
-        label: '/dev/ttyACM1 · 3-Ch Sensor Stream (Sim)',
-        manufacturer: 'Virtual Space-Delimited IMU / ADC Stream',
-        transport: 'simulator',
-        simulatorProfile: 'telemetry-stream',
-      },
-      {
-        id: 'sim://loopback',
-        label: '/dev/ttyS0 · Loopback Test Port (Sim)',
-        manufacturer: 'Virtual TX->RX Loopback',
-        transport: 'simulator',
-        simulatorProfile: 'loopback',
-      },
-    ];
+    const ports: PortDescriptor[] = [];
 
     if (this.isElectronAvailable() && window.electronSerial) {
       try {
         const nativePorts = await window.electronSerial.listPorts();
         for (const p of nativePorts) {
-          ports.unshift({
+          ports.push({
             id: `electron://${p.path}`,
             label: p.path,
             manufacturer: p.manufacturer || 'Native Serial Port',
@@ -113,8 +97,41 @@ export class SerialTransportManager {
           });
         }
       } catch {
-        // Ignore listing error and keep virtual ports available
+        // Ignore listing error
       }
+    }
+
+    if (await this.isDevMode()) {
+      ports.push(
+        {
+          id: 'sim://rs485-modbus',
+          label: '/dev/ttyUSB0 · RS-485 Field Bus (Sim)',
+          manufacturer: 'Virtual RS-485 Multi-Drop (3 Nodes)',
+          transport: 'simulator',
+          simulatorProfile: 'rs485-modbus',
+        },
+        {
+          id: 'sim://vt100-shell',
+          label: '/dev/ttyACM0 · STM32 VT100 Console (Sim)',
+          manufacturer: 'Virtual ANSI/VT100 RTOS Target',
+          transport: 'simulator',
+          simulatorProfile: 'vt100-shell',
+        },
+        {
+          id: 'sim://telemetry-stream',
+          label: '/dev/ttyACM1 · 3-Ch Sensor Stream (Sim)',
+          manufacturer: 'Virtual Space-Delimited IMU / ADC Stream',
+          transport: 'simulator',
+          simulatorProfile: 'telemetry-stream',
+        },
+        {
+          id: 'sim://loopback',
+          label: '/dev/ttyS0 · Loopback Test Port (Sim)',
+          manufacturer: 'Virtual TX->RX Loopback',
+          transport: 'simulator',
+          simulatorProfile: 'loopback',
+        }
+      );
     }
 
     return ports;

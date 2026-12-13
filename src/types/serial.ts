@@ -80,6 +80,7 @@ export interface ScriptLogEntry {
 export type ScriptRunStatus = 'idle' | 'running' | 'passed' | 'failed' | 'aborted';
 
 export interface ElectronSerialBridge {
+  isDevMode?: () => Promise<boolean>;
   listPorts: () => Promise<Array<{ path: string; manufacturer?: string; serialNumber?: string }>>;
   openPort: (config: SerialPortConfig) => Promise<{ ok: boolean; error?: string }>;
   closePort: () => Promise<void>;

@@ -12,6 +12,7 @@ interface SerialPortConfig {
 }
 
 const bridge = {
+  isDevMode: () => ipcRenderer.invoke('app:isDev'),
   listPorts: () => ipcRenderer.invoke('serial:list'),
   openPort: (config: SerialPortConfig) => ipcRenderer.invoke('serial:open', config),
   closePort: () => ipcRenderer.invoke('serial:close'),
