@@ -380,12 +380,15 @@ export function ModbusViewport({
                   aria-label="Poll interval"
                   className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131A27] px-2 py-1.5 text-xs font-mono text-slate-700 dark:text-slate-200"
                 >
-                  <option value={250}>250 ms</option>
-                  <option value={500}>500 ms</option>
-                  <option value={750}>750 ms</option>
-                  <option value={1000}>1000 ms</option>
-                  <option value={2000}>2000 ms</option>
-                  <option value={5000}>5000 ms</option>
+                  {Array.from(
+                    new Set([20, 50, 100, 150, 250, 500, 750, 1000, 2000, 5000, activeMap.pollIntervalMs])
+                  )
+                    .sort((a, b) => a - b)
+                    .map((ms) => (
+                      <option key={ms} value={ms}>
+                        {ms} ms
+                      </option>
+                    ))}
                 </select>
 
                 <button

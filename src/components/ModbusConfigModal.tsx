@@ -242,7 +242,7 @@ export function ModbusConfigModal({ map, onSave, onClose }: ModbusConfigModalPro
           ) : (
             <>
               {/* Device Map Metadata */}
-              <div className="grid grid-cols-1 md:grid-cols-5 gap-3">
+              <div className="grid grid-cols-1 md:grid-cols-6 gap-3">
                 <div className="md:col-span-2 space-y-1">
                   <label className="block text-[11px] font-medium text-slate-500 dark:text-slate-400">
                     Map Name
@@ -278,13 +278,31 @@ export function ModbusConfigModal({ map, onSave, onClose }: ModbusConfigModalPro
                   </label>
                   <input
                     type="number"
-                    min={100}
-                    step={50}
+                    min={10}
+                    step={10}
                     value={draft.pollIntervalMs}
                     onChange={(e) =>
                       syncDraft({
                         ...draft,
-                        pollIntervalMs: Math.max(100, Number(e.target.value) || 500),
+                        pollIntervalMs: Math.max(10, Number(e.target.value) || 100),
+                      })
+                    }
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131A27] px-3 py-1.5 text-xs font-mono text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="block text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                    Timeout (ms)
+                  </label>
+                  <input
+                    type="number"
+                    min={20}
+                    step={10}
+                    value={draft.responseTimeoutMs}
+                    onChange={(e) =>
+                      syncDraft({
+                        ...draft,
+                        responseTimeoutMs: Math.max(20, Number(e.target.value) || 200),
                       })
                     }
                     className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131A27] px-3 py-1.5 text-xs font-mono text-slate-900 dark:text-slate-100"

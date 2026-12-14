@@ -230,6 +230,8 @@ export default function App() {
   const plotPausedRef = useRef(plotPaused);
   const plotSampleIndexRef = useRef(0);
   const activeModbusMapRef = useRef(activeModbusMap);
+  const viewModeRef = useRef(viewMode);
+  const baudRateRef = useRef(config.baudRate);
   const modbusQueueRef = useRef<Promise<void>>(Promise.resolve());
   const passiveModbusQueryRef = useRef<PassiveModbusMasterQuery | null>(null);
   const auditStormMuteRef = useRef(false);
@@ -241,6 +243,14 @@ export default function App() {
   useEffect(() => {
     passiveModeRef.current = config.passiveMode;
   }, [config.passiveMode]);
+
+  useEffect(() => {
+    viewModeRef.current = viewMode;
+  }, [viewMode]);
+
+  useEffect(() => {
+    baudRateRef.current = config.baudRate;
+  }, [config.baudRate]);
 
   useEffect(() => {
     activePlotProfileRef.current = activePlotProfile;
@@ -314,7 +324,11 @@ export default function App() {
         framesRef.current = [...framesRef.current.slice(-1499), frame];
         setFrames(framesRef.current);
 
-        if (frame.direction !== 'SYS') {
+        if (
+          frame.direction !== 'SYS' &&
+          viewModeRef.current !== 'modbus' &&
+          viewModeRef.current !== 'plotter'
+        ) {
           vtRef.current.writeBytes(frame.bytes);
           setVtScreen(vtRef.current.getSnapshot());
         }
@@ -720,7 +734,7 @@ export default function App() {
         };
 
         frameListenersRef.current.add(onFrame);
-        timer = window.setTimeout(() => finish(null), Math.max(80, timeoutMs));
+        timer = window.setTimeout(() => finish(null), Math.max(20, timeoutMs));
       });
     },
     []
@@ -888,7 +902,13 @@ export default function App() {
           });
         }
 
-        await new Promise((r) => window.setTimeout(r, 25));
+        const baud = baudRateRef.current || 115200;
+        const interBatchDelayMs =
+          baud >= 57600 ? 4 : baud >= 19200 ? 6 : baud >= 9600 ? 10 : 18;
+        const postBatchWaitMs = !parsed
+          ? Math.max(12, interBatchDelayMs * 2)
+          : interBatchDelayMs;
+        await new Promise((r) => window.setTimeout(r, postBatchWaitMs));
       }
     });
   }, [appendModbusWireLog, awaitModbusReplyWithRaw, runModbusTransaction, sendBytesToPort]);
@@ -909,12 +929,13 @@ export default function App() {
 
     const tick = async () => {
       if (cancelled) return;
+      const cycleStart = Date.now();
       await pollModbusOnce();
       if (!cancelled) {
-        timer = window.setTimeout(
-          () => void tick(),
-          Math.max(100, activeModbusMapRef.current.pollIntervalMs || 750)
-        );
+        const targetPeriodMs = Math.max(10, activeModbusMapRef.current.pollIntervalMs || 750);
+        const elapsedMs = Date.now() - cycleStart;
+        const nextDelayMs = Math.max(5, targetPeriodMs - elapsedMs);
+        timer = window.setTimeout(() => void tick(), nextDelayMs);
       }
     };
 

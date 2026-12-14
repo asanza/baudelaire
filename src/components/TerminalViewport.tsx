@@ -119,6 +119,7 @@ export function TerminalViewport({
   }, []);
 
   const filteredFrames = useMemo(() => {
+    if (viewMode !== 'packet') return [];
     const q = searchQuery.trim().toLowerCase();
     return frames.filter((f) => {
       if (directionFilter !== 'ALL' && f.direction !== directionFilter) return false;
@@ -131,9 +132,10 @@ export function TerminalViewport({
         (f.decodedHint?.toLowerCase().includes(q) ?? false)
       );
     });
-  }, [frames, directionFilter, searchQuery]);
+  }, [frames, directionFilter, searchQuery, viewMode]);
 
   const rawLines = useMemo(() => {
+    if (viewMode !== 'raw') return [];
     const lines = buildRawTerminalLines(frames, directionFilter);
     const q = searchQuery.trim().toLowerCase();
     if (!q) return lines;
@@ -145,7 +147,7 @@ export function TerminalViewport({
       const hex = formatHexBytes(line.bytes).toLowerCase();
       return ascii.includes(q) || hex.includes(q);
     });
-  }, [frames, directionFilter, searchQuery]);
+  }, [frames, directionFilter, searchQuery, viewMode]);
 
   // Auto-scroll effect for packet monitor
   useEffect(() => {

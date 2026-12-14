@@ -556,47 +556,93 @@ export function parseModbusReadResponse(
   expectedQuantity: number
 ): ParsedModbusReadResponse {
   if (bytes.length < 5) return { kind: 'invalid' };
-  if (!verifyModbusCrc16(bytes)) return { kind: 'crc_error' };
 
-  const slaveId = bytes[0];
-  const fc = bytes[1];
-  if (slaveId !== expectedSlaveId) return { kind: 'invalid' };
+  const expectedByteCount =
+    expectedFc === 1 || expectedFc === 2
+      ? Math.ceil(expectedQuantity / 8)
+      : expectedQuantity * 2;
 
-  if (fc === (expectedFc | 0x80)) {
-    const code = bytes[2];
-    return {
-      kind: 'exception',
-      slaveId,
-      fc,
-      exceptionCode: code,
-      exceptionMessage: MODBUS_EXCEPTION_CODES[code] || `Exception 0x${code.toString(16).toUpperCase()}`,
-    };
+  const decodeValidFrame = (frame: number[]): ParsedModbusReadResponse | null => {
+    if (frame.length < 5 || !verifyModbusCrc16(frame)) return null;
+    const slaveId = frame[0];
+    const fc = frame[1];
+    if (slaveId !== expectedSlaveId) return null;
+
+    if (fc === (expectedFc | 0x80) && frame.length === 5) {
+      const code = frame[2];
+      return {
+        kind: 'exception',
+        slaveId,
+        fc,
+        exceptionCode: code,
+        exceptionMessage:
+          MODBUS_EXCEPTION_CODES[code] || `Exception 0x${code.toString(16).toUpperCase()}`,
+      };
+    }
+
+    if (fc !== expectedFc) return null;
+    const byteCount = frame[2];
+    if (byteCount < expectedByteCount || frame.length !== 3 + byteCount + 2) {
+      return null;
+    }
+
+    if (fc === 3 || fc === 4) {
+      const words: number[] = [];
+      for (let i = 0; i < expectedQuantity; i++) {
+        const idx = 3 + i * 2;
+        words.push(((frame[idx] & 0xff) << 8) | (frame[idx + 1] & 0xff));
+      }
+      return { kind: 'ok', slaveId, fc, words };
+    }
+
+    if (fc === 1 || fc === 2) {
+      const bools: boolean[] = [];
+      for (let i = 0; i < expectedQuantity; i++) {
+        const byteVal = frame[3 + Math.floor(i / 8)] ?? 0;
+        bools.push(Boolean((byteVal >> (i % 8)) & 1));
+      }
+      return { kind: 'ok', slaveId, fc, bools };
+    }
+
+    return null;
+  };
+
+  // Scan buffer for a valid CRC-verified reply (resilient to leading stray bytes or RS-485 TX echo)
+  for (let offset = 0; offset <= bytes.length - 5; offset++) {
+    if (bytes[offset] !== expectedSlaveId) continue;
+    const fc = bytes[offset + 1];
+
+    if (fc === (expectedFc | 0x80)) {
+      const parsed = decodeValidFrame(bytes.slice(offset, offset + 5));
+      if (parsed) return parsed;
+    } else if (fc === expectedFc) {
+      const byteCount = bytes[offset + 2];
+      if (byteCount >= expectedByteCount && byteCount <= 250) {
+        const frameLen = 3 + byteCount + 2;
+        if (offset + frameLen <= bytes.length) {
+          const parsed = decodeValidFrame(bytes.slice(offset, offset + frameLen));
+          if (parsed) return parsed;
+        }
+      }
+    }
   }
 
-  if (fc !== expectedFc) return { kind: 'invalid' };
-
-  const byteCount = bytes[2];
-  if (bytes.length !== 3 + byteCount + 2) return { kind: 'invalid' };
-
-  if (fc === 3 || fc === 4) {
-    if (byteCount < expectedQuantity * 2) return { kind: 'invalid' };
-    const words: number[] = [];
-    for (let i = 0; i < expectedQuantity; i++) {
-      const idx = 3 + i * 2;
-      words.push(((bytes[idx] & 0xff) << 8) | (bytes[idx + 1] & 0xff));
+  // No valid complete frame yet; only report crc_error once a full candidate frame starting at 0 has arrived
+  if (bytes[0] === expectedSlaveId) {
+    const fc = bytes[1];
+    if (fc === (expectedFc | 0x80)) {
+      return { kind: 'crc_error' };
     }
-    return { kind: 'ok', slaveId, fc, words };
-  }
-
-  if (fc === 1 || fc === 2) {
-    const neededBytes = Math.ceil(expectedQuantity / 8);
-    if (byteCount < neededBytes) return { kind: 'invalid' };
-    const bools: boolean[] = [];
-    for (let i = 0; i < expectedQuantity; i++) {
-      const byteVal = bytes[3 + Math.floor(i / 8)] ?? 0;
-      bools.push(Boolean((byteVal >> (i % 8)) & 1));
+    if (fc === expectedFc) {
+      const byteCount = bytes[2];
+      if (byteCount >= expectedByteCount && byteCount <= 250) {
+        const expectedLen = 3 + byteCount + 2;
+        if (bytes.length < expectedLen) {
+          return { kind: 'invalid' };
+        }
+        return { kind: 'crc_error' };
+      }
     }
-    return { kind: 'ok', slaveId, fc, bools };
   }
 
   return { kind: 'invalid' };
@@ -612,20 +658,43 @@ export function parseModbusWriteAck(
   exceptionMessage?: string;
 } {
   if (bytes.length < 5) return { kind: 'invalid' };
-  if (!verifyModbusCrc16(bytes)) return { kind: 'crc_error' };
-  if (bytes[0] !== expectedSlaveId) return { kind: 'invalid' };
-  const fc = bytes[1];
-  if (fc === (expectedFc | 0x80)) {
-    const code = bytes[2];
-    return {
-      kind: 'exception',
-      exceptionCode: code,
-      exceptionMessage: MODBUS_EXCEPTION_CODES[code] || `Exception 0x${code.toString(16).toUpperCase()}`,
-    };
+
+  for (let offset = 0; offset <= bytes.length - 5; offset++) {
+    if (bytes[offset] !== expectedSlaveId) continue;
+    const fc = bytes[offset + 1];
+
+    if (fc === (expectedFc | 0x80)) {
+      const slice = bytes.slice(offset, offset + 5);
+      if (verifyModbusCrc16(slice)) {
+        const code = slice[2];
+        return {
+          kind: 'exception',
+          exceptionCode: code,
+          exceptionMessage:
+            MODBUS_EXCEPTION_CODES[code] || `Exception 0x${code.toString(16).toUpperCase()}`,
+        };
+      }
+    } else if (fc === expectedFc && offset + 8 <= bytes.length) {
+      const slice = bytes.slice(offset, offset + 8);
+      if (verifyModbusCrc16(slice)) {
+        return { kind: 'ok' };
+      }
+    }
   }
-  if (fc === expectedFc && bytes.length === 8) {
-    return { kind: 'ok' };
+
+  if (bytes[0] === expectedSlaveId) {
+    const fc = bytes[1];
+    if (fc === (expectedFc | 0x80)) {
+      return { kind: 'crc_error' };
+    }
+    if (fc === expectedFc) {
+      if (bytes.length < 8) {
+        return { kind: 'invalid' };
+      }
+      return { kind: 'crc_error' };
+    }
   }
+
   return { kind: 'invalid' };
 }
 
@@ -945,8 +1014,8 @@ export function validateModbusMapJson(raw: string): {
       name: record.name.trim(),
       description: typeof record.description === 'string' ? record.description : undefined,
       slaveId,
-      pollIntervalMs: Number.isFinite(pollIntervalMs) ? Math.max(100, pollIntervalMs) : 750,
-      responseTimeoutMs: Number.isFinite(responseTimeoutMs) ? Math.max(80, responseTimeoutMs) : 350,
+      pollIntervalMs: Number.isFinite(pollIntervalMs) ? Math.max(10, pollIntervalMs) : 750,
+      responseTimeoutMs: Number.isFinite(responseTimeoutMs) ? Math.max(20, responseTimeoutMs) : 350,
       defaultWordOrder,
       entries: normalizedEntries,
     },
