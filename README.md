@@ -113,3 +113,11 @@ When connected to the built-in **`3-Phase Power Monitor (Sim)`** virtual port (a
 ## Formal PDF & Print Export
 
 Once an audit completes, click **`Download Formal PDF`** to export a paginated A4 PDF compliance document (`baudelaire-iec62443-sl1-report-*.pdf`) containing the overall verdict, target metadata, pass/fail breakdown, per-test findings with raw TX/RX hex evidence, remediations, and the manual SL-1 verification scope—or click **`Print Report`** for clean A4 print formatting.
+
+---
+
+## License, Privacy & Microsoft Store Packaging
+
+- **License:** Baudelaire is open-source software licensed under the [MIT License](./LICENSE).
+- **Privacy Policy:** Baudelaire runs locally on your workstation and communicates only with the serial/USB-UART hardware ports or virtual simulators you explicitly open. It does not collect telemetry, analytics, crash dumps, or user data, and does not transmit data to external servers.
+- **Windows MSIX Packaging:** The GitHub Actions Windows pipeline also produces an `.msix` package via `electron/build-msix.ps1` for Microsoft Store submission. To bind it to your Microsoft Partner Center listing, set `MS_STORE_IDENTITY_NAME`, `MS_STORE_PUBLISHER`, and `MS_STORE_PUBLISHER_DISPLAY_NAME` under **Settings → Secrets and variables → Actions → Variables**.
