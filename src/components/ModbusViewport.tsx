@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ChevronDown,
   ChevronRight,
+  Cpu,
   Download,
   Lock,
   Pause,
@@ -16,6 +17,15 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import type {
+  BfiAuditIntensity,
+  BfiHelloResponse,
+  BfiPinCheckResult,
+  BfiProgressEvent,
+  BfiRunRequest,
+  BfiRunResult,
+  BfiSampleEvent,
+} from '../types/bfi';
 import type {
   ModbusEntryLiveValue,
   ModbusPollStats,
@@ -31,6 +41,7 @@ import {
   validateModbusMapJson,
 } from '../utils/modbusEngine';
 import { triggerFileDownload } from '../utils/serialProtocol';
+import { HardwareBenchView } from './HardwareBenchView';
 import {
   type AuditProgressState,
   ModbusSecurityAuditView,
@@ -63,10 +74,26 @@ interface ModbusViewportProps {
   auditReport: Iec62443AuditReport | null;
   auditError: string | null;
   isModbusSimulatorActive: boolean;
+  isBfiSimulatorActive: boolean;
   simSecurityProfile: SimulatorSecurityProfile;
   onChangeSimSecurityProfile: (profile: SimulatorSecurityProfile) => void;
+  bfiIntensity: BfiAuditIntensity;
+  onChangeBfiIntensity: (intensity: BfiAuditIntensity) => void;
   onRunAudit: () => void;
   onAbortAudit: () => void;
+  bfiInfo: BfiHelloResponse | null;
+  bfiPinCheck: BfiPinCheckResult | null;
+  bfiProbing: boolean;
+  bfiRunning: boolean;
+  bfiProgress: BfiProgressEvent | null;
+  bfiSamples: BfiSampleEvent[];
+  bfiResult: BfiRunResult | null;
+  bfiRawLines: string[];
+  bfiError: string | null;
+  onProbeBfi: () => void;
+  onCheckBfiPins: () => void;
+  onRunBfiTest: (req: BfiRunRequest) => void;
+  onAbortBfiTest: () => void;
 }
 
 const TABLE_LABELS: Record<ModbusRegisterEntry['table'], string> = {
@@ -110,12 +137,28 @@ export function ModbusViewport({
   auditReport,
   auditError,
   isModbusSimulatorActive,
+  isBfiSimulatorActive,
   simSecurityProfile,
   onChangeSimSecurityProfile,
+  bfiIntensity,
+  onChangeBfiIntensity,
   onRunAudit,
   onAbortAudit,
+  bfiInfo,
+  bfiPinCheck,
+  bfiProbing,
+  bfiRunning,
+  bfiProgress,
+  bfiSamples,
+  bfiResult,
+  bfiRawLines,
+  bfiError,
+  onProbeBfi,
+  onCheckBfiPins,
+  onRunBfiTest,
+  onAbortBfiTest,
 }: ModbusViewportProps) {
-  const [subView, setSubView] = useState<'monitor' | 'audit'>('monitor');
+  const [subView, setSubView] = useState<'monitor' | 'audit' | 'hardware'>('monitor');
   const [tableFilter, setTableFilter] = useState<'all' | 'registers' | 'coils' | 'rw'>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [expandedEntryIds, setExpandedEntryIds] = useState<Record<string, boolean>>({});
@@ -274,7 +317,7 @@ export function ModbusViewport({
             <button
               type="button"
               onClick={() => setSubView('audit')}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md font-medium transition-colors cursor-pointer ${
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md font-medium transition-colors cursor-pointer whitespace-nowrap ${
                 subView === 'audit'
                   ? 'bg-white dark:bg-slate-800 text-sky-700 dark:text-sky-300 shadow-xs'
                   : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
@@ -282,6 +325,18 @@ export function ModbusViewport({
             >
               <ShieldCheck className="w-3.5 h-3.5" />
               IEC 62443-4-2 SL-1 Audit
+            </button>
+            <button
+              type="button"
+              onClick={() => setSubView('hardware')}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                subView === 'hardware'
+                  ? 'bg-white dark:bg-slate-800 text-sky-700 dark:text-sky-300 shadow-xs'
+                  : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+              }`}
+            >
+              <Cpu className="w-3.5 h-3.5" />
+              Hardware Bench (BFI-1)
             </button>
           </div>
 
@@ -430,7 +485,31 @@ export function ModbusViewport({
         )}
       </div>
 
-      {subView === 'audit' ? (
+      {subView === 'hardware' ? (
+        <HardwareBenchView
+          activeMap={activeMap}
+          serialConfig={serialConfig}
+          isConnected={isConnected}
+          passiveMode={passiveMode}
+          isBfiSimulatorActive={isBfiSimulatorActive}
+          simSecurityProfile={simSecurityProfile}
+          onChangeSimSecurityProfile={onChangeSimSecurityProfile}
+          bfiInfo={bfiInfo}
+          pinCheck={bfiPinCheck}
+          isProbing={bfiProbing}
+          isRunning={bfiRunning}
+          progress={bfiProgress}
+          samples={bfiSamples}
+          result={bfiResult}
+          rawLines={bfiRawLines}
+          errorMessage={bfiError}
+          onProbeBoard={onProbeBfi}
+          onCheckPins={onCheckBfiPins}
+          onRunTest={onRunBfiTest}
+          onAbortTest={onAbortBfiTest}
+          onConnectClick={onConnectClick}
+        />
+      ) : subView === 'audit' ? (
         <ModbusSecurityAuditView
           activeMap={activeMap}
           serialConfig={serialConfig}
@@ -440,7 +519,10 @@ export function ModbusViewport({
           progress={auditProgress}
           report={auditReport}
           errorMessage={auditError}
-          isModbusSimulatorActive={isModbusSimulatorActive}
+          isModbusSimulatorActive={isModbusSimulatorActive || isBfiSimulatorActive}
+          bfiInfo={bfiInfo}
+          bfiIntensity={bfiIntensity}
+          onChangeBfiIntensity={onChangeBfiIntensity}
           simSecurityProfile={simSecurityProfile}
           onChangeSimSecurityProfile={onChangeSimSecurityProfile}
           onRunAudit={onRunAudit}

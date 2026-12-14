@@ -1,5 +1,6 @@
 import type { SimulatorSecurityProfile } from '../types/modbusSecurity';
 import type { PortDescriptor, SerialPortConfig, SimulatorProfile } from '../types/serial';
+import { BfiBlackpillSimulator } from '../utils/bfiSimulator';
 import { GenericModbusRelaySimulator } from '../utils/modbusDeviceSimulator';
 import { computeModbusCrc16, formatHexBytes, verifyModbusCrc16 } from '../utils/serialProtocol';
 
@@ -59,6 +60,7 @@ export class SerialTransportManager {
   private simHistoryIdx = -1;
   private simBusStep = 0;
   private modbusRelaySim = new GenericModbusRelaySimulator(1);
+  private bfiBlackpillSim = new BfiBlackpillSimulator();
 
   constructor(callbacks: SerialTransportCallbacks) {
     this.callbacks = callbacks;
@@ -66,6 +68,7 @@ export class SerialTransportManager {
 
   public setModbusSimSecurityProfile(profile: SimulatorSecurityProfile): void {
     this.modbusRelaySim.setSecurityProfile(profile);
+    this.bfiBlackpillSim.setSecurityProfile(profile);
   }
 
   public getModbusSimSecurityProfile(): SimulatorSecurityProfile {
@@ -127,6 +130,13 @@ export class SerialTransportManager {
           manufacturer: 'Virtual Modbus RTU Power Monitor & Relay (Node 1)',
           transport: 'simulator',
           simulatorProfile: 'modbus-relay',
+        },
+        {
+          id: 'sim://bfi-blackpill',
+          label: '/dev/ttyACM2 · BlackPill BFI-1 Stress Probe (Sim)',
+          manufacturer: 'Virtual STM32F411CEU6 Zephyr BFI/1.0 Hardware Bench',
+          transport: 'simulator',
+          simulatorProfile: 'bfi-blackpill',
         },
         {
           id: 'sim://vt100-shell',
@@ -289,6 +299,11 @@ export class SerialTransportManager {
 
     if (profile === 'modbus-relay') {
       this.modbusRelaySim.resetHealthyState();
+      return;
+    }
+
+    if (profile === 'bfi-blackpill') {
+      this.bfiBlackpillSim.reset();
       return;
     }
 
@@ -472,6 +487,19 @@ export class SerialTransportManager {
         });
       }, 15);
       this.simTimers.push(t);
+      return;
+    }
+
+    if (this.simProfile === 'bfi-blackpill') {
+      const encoder = new TextEncoder();
+      this.bfiBlackpillSim.handleIncomingBytes(bytes, (jsonLine) => {
+        if (this.activeKind !== 'simulator' || this.simProfile !== 'bfi-blackpill') return;
+        this.callbacks.onData({
+          bytes: Array.from(encoder.encode(`${jsonLine}\n`)),
+          direction: 'RX',
+          busNode: 'BFI-1 BlackPill',
+        });
+      });
       return;
     }
 
@@ -670,6 +698,7 @@ export class SerialTransportManager {
   }
 
   public async disconnect(): Promise<void> {
+    this.bfiBlackpillSim.clearTimers();
     for (const id of this.simTimers) {
       window.clearTimeout(id);
       window.clearInterval(id);

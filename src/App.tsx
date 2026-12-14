@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { LeftSidebar } from './components/LeftSidebar';
 import { ModbusConfigModal } from './components/ModbusConfigModal';
 import type { AuditProgressState } from './components/ModbusSecurityAuditView';
@@ -13,6 +13,15 @@ import { DEFAULT_MODBUS_MAPS } from './data/modbusPresets';
 import { DEFAULT_PLOT_PROFILES } from './data/plotPresets';
 import { DEFAULT_MACROS, DEFAULT_TEST_SCRIPTS } from './data/presets';
 import { SerialTransportManager } from './services/serialTransport';
+import type {
+  BfiAuditIntensity,
+  BfiHelloResponse,
+  BfiPinCheckResult,
+  BfiProgressEvent,
+  BfiRunRequest,
+  BfiRunResult,
+  BfiSampleEvent,
+} from './types/bfi';
 import type {
   ModbusEntryLiveValue,
   ModbusPollStats,
@@ -54,7 +63,14 @@ import {
   StreamFramer,
   type FramedPacket,
 } from './utils/plotEngine';
-import { runIec62443Sl1Audit } from './utils/modbusSecurityEngine';
+import {
+  bfiAbort,
+  bfiHandshake,
+  bfiPinCheck,
+  bfiRunStressTest,
+  type BfiWireTransport,
+} from './utils/bfiClient';
+import { runBfiHardwareAudit, runIec62443Sl1Audit } from './utils/modbusSecurityEngine';
 import { runAutomatedTestScript } from './utils/scriptRunner';
 import {
   computeModbusCrc16,
@@ -214,6 +230,19 @@ export default function App() {
   const [simSecurityProfile, setSimSecurityProfile] =
     useState<SimulatorSecurityProfile>('unprotected');
   const auditAbortRef = useRef<AbortController | null>(null);
+
+  // BlackPill BFI-1 Hardware Bench State
+  const [bfiInfo, setBfiInfo] = useState<BfiHelloResponse | null>(null);
+  const [bfiPinCheckState, setBfiPinCheckState] = useState<BfiPinCheckResult | null>(null);
+  const [bfiProbing, setBfiProbing] = useState(false);
+  const [bfiRunning, setBfiRunning] = useState(false);
+  const [bfiProgress, setBfiProgress] = useState<BfiProgressEvent | null>(null);
+  const [bfiSamples, setBfiSamples] = useState<BfiSampleEvent[]>([]);
+  const [bfiResult, setBfiResult] = useState<BfiRunResult | null>(null);
+  const [bfiRawLines, setBfiRawLines] = useState<string[]>([]);
+  const [bfiError, setBfiError] = useState<string | null>(null);
+  const [bfiAuditIntensity, setBfiAuditIntensity] = useState<BfiAuditIntensity>('standard');
+  const bfiAbortRef = useRef<AbortController | null>(null);
 
   const activeModbusMap =
     modbusMaps.find((m) => m.id === activeModbusMapId) ||
@@ -402,6 +431,9 @@ export default function App() {
       onClose: () => {
         setIsConnected(false);
         setActiveRepeatMacroId(null);
+        setBfiInfo(null);
+        setBfiPinCheckState(null);
+        setBfiRunning(false);
         appendFrame({
           direction: 'SYS',
           bytes: [],
@@ -458,6 +490,9 @@ export default function App() {
         setActiveModbusMapId('generic-3ph-monitor');
       }
       setModbusPolling(true);
+    } else if (descriptor?.simulatorProfile === 'bfi-blackpill') {
+      setViewMode('modbus');
+      setModbusPolling(false);
     }
   };
 
@@ -492,7 +527,11 @@ export default function App() {
         window.clearInterval(repeatTimerRef.current);
         repeatTimerRef.current = null;
       }
+      bfiAbortRef.current?.abort();
       setActiveRepeatMacroId(null);
+      setBfiInfo(null);
+      setBfiPinCheckState(null);
+      setBfiRunning(false);
       await transport.disconnect();
       setIsConnected(false);
       appendFrame({
@@ -505,6 +544,9 @@ export default function App() {
 
     setIsConnecting(true);
     setLoadedSession(null);
+    setBfiInfo(null);
+    setBfiPinCheckState(null);
+    setBfiError(null);
     try {
       await transport.connect(selectedPort, config);
       setIsConnected(true);
@@ -513,6 +555,11 @@ export default function App() {
         bytes: [],
         text: `Connected to ${selectedPort.label} at ${config.baudRate} ${config.dataBits}${config.parity[0].toUpperCase()}${config.stopBits}${config.passiveMode ? ' (Passive RS-485 Listen)' : ''}.`,
       });
+      if (selectedPort.simulatorProfile === 'bfi-blackpill' && !config.passiveMode) {
+        window.setTimeout(() => {
+          void handleProbeBfi();
+        }, 80);
+      }
     } catch (err) {
       appendFrame({
         direction: 'SYS',
@@ -1274,6 +1321,99 @@ export default function App() {
     []
   );
 
+  const bfiTransport = useMemo<BfiWireTransport>(
+    () => ({
+      sendBytes: sendBytesToPort,
+      subscribeBytes: (listener) => {
+        const onFrame = (frame: SerialFrame) => {
+          if (frame.direction === 'RX' || frame.direction === 'BUS') {
+            listener(frame.bytes);
+          }
+        };
+        frameListenersRef.current.add(onFrame);
+        return () => {
+          frameListenersRef.current.delete(onFrame);
+        };
+      },
+    }),
+    [sendBytesToPort]
+  );
+
+  const appendBfiRawLine = useCallback((line: string) => {
+    setBfiRawLines((prev) => [line, ...prev.slice(0, 199)]);
+  }, []);
+
+  const handleProbeBfi = async () => {
+    if (!isConnectedRef.current || passiveModeRef.current || bfiProbing) return;
+    setBfiProbing(true);
+    setBfiError(null);
+    try {
+      const info = await bfiHandshake(bfiTransport, 1800);
+      setBfiInfo(info);
+      setModbusPolling(false);
+      appendBfiRawLine(JSON.stringify(info));
+    } catch (err) {
+      setBfiInfo(null);
+      setBfiError(err instanceof Error ? err.message : 'BFI-1 handshake failed.');
+    } finally {
+      setBfiProbing(false);
+    }
+  };
+
+  const handleCheckBfiPins = async () => {
+    if (!isConnectedRef.current || passiveModeRef.current || bfiProbing || bfiRunning) return;
+    setBfiProbing(true);
+    setBfiError(null);
+    try {
+      const pins = await bfiPinCheck(bfiTransport, 1800);
+      setBfiPinCheckState(pins);
+      appendBfiRawLine(JSON.stringify(pins));
+    } catch (err) {
+      setBfiError(err instanceof Error ? err.message : 'Pin check failed.');
+    } finally {
+      setBfiProbing(false);
+    }
+  };
+
+  const handleRunBfiTest = async (req: BfiRunRequest) => {
+    if (!isConnectedRef.current || passiveModeRef.current || bfiRunning) return;
+    bfiAbortRef.current?.abort();
+    const controller = new AbortController();
+    bfiAbortRef.current = controller;
+
+    setModbusPolling(false);
+    setBfiRunning(true);
+    setBfiError(null);
+    setBfiResult(null);
+    setBfiSamples([]);
+    setBfiProgress({ event: 'progress', done: 0, total: req.cycles ?? 1 });
+
+    auditStormMuteRef.current = true;
+    try {
+      const result = await bfiRunStressTest(
+        bfiTransport,
+        req,
+        {
+          onProgress: (p) => setBfiProgress(p),
+          onSample: (s) => setBfiSamples((prev) => [...prev.slice(-499), s]),
+          onRawLine: appendBfiRawLine,
+        },
+        controller.signal
+      );
+      setBfiResult(result);
+    } catch (err) {
+      setBfiError(err instanceof Error ? err.message : 'Hardware stress run failed.');
+    } finally {
+      auditStormMuteRef.current = false;
+      setBfiRunning(false);
+    }
+  };
+
+  const handleAbortBfiTest = () => {
+    bfiAbortRef.current?.abort();
+    void bfiAbort(bfiTransport).catch(() => {});
+  };
+
   const handleRunIec62443Audit = async () => {
     if (!isConnectedRef.current || passiveModeRef.current || auditRunning) return;
 
@@ -1287,8 +1427,10 @@ export default function App() {
     setAuditReport(null);
     setAuditProgress({
       completed: 0,
-      total: 15,
-      currentName: 'Initializing active probes...',
+      total: bfiInfo ? 7 : 15,
+      currentName: bfiInfo
+        ? `Initializing BFI-1 hardware audit on ${bfiInfo.board}...`
+        : 'Initializing active probes...',
       framesSent: 0,
     });
 
@@ -1297,29 +1439,41 @@ export default function App() {
 
     try {
       await runModbusTransaction(async () => {
-        const report = await runIec62443Sl1Audit({
-          map: activeModbusMapRef.current,
-          portLabel,
-          serialParams,
-          serialConfig: config,
-          transport: {
-            sendBytes: sendBytesToPort,
-            awaitRawReply: (t, check) => awaitRawModbusReply(t, check, controller.signal),
-            isAborted: () => controller.signal.aborted || !isConnectedRef.current,
-            setStormMute: (muted) => {
-              auditStormMuteRef.current = muted;
-            },
-            logSystemEvent: (message) =>
-              appendFrame({
-                direction: 'SYS',
-                bytes: [],
-                text: message,
-              }),
-          },
-          onProgress: (p) => {
-            setAuditProgress(p);
-          },
-        });
+        const report = bfiInfo
+          ? await runBfiHardwareAudit({
+              map: activeModbusMapRef.current,
+              bfiInfo,
+              portLabel,
+              serialConfig: config,
+              transport: bfiTransport,
+              intensity: bfiAuditIntensity,
+              signal: controller.signal,
+              onProgress: (p) => setAuditProgress(p),
+              onRawLine: appendBfiRawLine,
+            })
+          : await runIec62443Sl1Audit({
+              map: activeModbusMapRef.current,
+              portLabel,
+              serialParams,
+              serialConfig: config,
+              transport: {
+                sendBytes: sendBytesToPort,
+                awaitRawReply: (t, check) => awaitRawModbusReply(t, check, controller.signal),
+                isAborted: () => controller.signal.aborted || !isConnectedRef.current,
+                setStormMute: (muted) => {
+                  auditStormMuteRef.current = muted;
+                },
+                logSystemEvent: (message) =>
+                  appendFrame({
+                    direction: 'SYS',
+                    bytes: [],
+                    text: message,
+                  }),
+              },
+              onProgress: (p) => {
+                setAuditProgress(p);
+              },
+            });
         if (!controller.signal.aborted) {
           setAuditReport(report);
         } else {
@@ -1658,10 +1812,26 @@ export default function App() {
               auditReport={auditReport}
               auditError={auditError}
               isModbusSimulatorActive={selectedPort?.simulatorProfile === 'modbus-relay'}
+              isBfiSimulatorActive={selectedPort?.simulatorProfile === 'bfi-blackpill'}
               simSecurityProfile={simSecurityProfile}
               onChangeSimSecurityProfile={handleChangeSimSecurityProfile}
+              bfiIntensity={bfiAuditIntensity}
+              onChangeBfiIntensity={setBfiAuditIntensity}
               onRunAudit={() => void handleRunIec62443Audit()}
               onAbortAudit={handleAbortIec62443Audit}
+              bfiInfo={bfiInfo}
+              bfiPinCheck={bfiPinCheckState}
+              bfiProbing={bfiProbing}
+              bfiRunning={bfiRunning}
+              bfiProgress={bfiProgress}
+              bfiSamples={bfiSamples}
+              bfiResult={bfiResult}
+              bfiRawLines={bfiRawLines}
+              bfiError={bfiError}
+              onProbeBfi={() => void handleProbeBfi()}
+              onCheckBfiPins={() => void handleCheckBfiPins()}
+              onRunBfiTest={(req) => void handleRunBfiTest(req)}
+              onAbortBfiTest={handleAbortBfiTest}
             />
           }
         />

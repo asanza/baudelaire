@@ -1,5 +1,7 @@
 # Baudelaire Companion MCU Hardware Stress Board (`BFI-1`)
 
+> **Zephyr Firmware Available:** See [`firmware/README.md`](./firmware/README.md) for the complete Zephyr RTOS implementation targeting the WeAct BlackPill `STM32F411CEU6` (`blackpill_f411ce`).
+
 A standard PC USB-to-RS485 adapter cannot synthesize microsecond-exact `1.5T` intra-frame pauses, parity/framing errors, `BREAK` assertions, or sub-millisecond mid-reply bus collisions because OS USB bulk transfers batch bytes in `1–16 ms` intervals.
 
 This document specifies a compact, low-cost **Companion Microcontroller Stress Board (`BFI-1`)** controlled by Baudelaire over a USB CDC serial command channel (`BFI/1.0` JSON lines) to perform deterministic physical-layer and real-time UART stress testing on RS-485 Modbus RTU targets.

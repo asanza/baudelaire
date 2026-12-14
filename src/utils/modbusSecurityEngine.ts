@@ -1,3 +1,4 @@
+import type { BfiAuditIntensity, BfiHelloResponse } from '../types/bfi';
 import type { ModbusRegisterEntry, ModbusRegisterMap } from '../types/modbus';
 import type {
   AuditDurationEstimate,
@@ -7,6 +8,13 @@ import type {
   SecurityTestCaseResult,
 } from '../types/modbusSecurity';
 import type { SerialPortConfig } from '../types/serial';
+import {
+  BFI_AUDIT_PRESETS,
+  type BfiWireTransport,
+  bfiRunStressTest,
+  buildBfiModbusReadHex,
+  computeModbusTimingBounds,
+} from './bfiClient';
 import {
   buildModbusReadRequest,
   buildModbusWriteSingleCoilRequest,
@@ -1547,6 +1555,423 @@ export async function runIec62443Sl1Audit(options: {
     slaveId: map.slaveId,
     portLabel,
     serialParams,
+    mappedPointsCount: map.entries.length,
+    overallVerdict,
+    summary: {
+      passed,
+      failed,
+      warnings,
+      manual,
+      totalAutomated: results.length,
+    },
+    results,
+    outOfScopeNotes: OUT_OF_SCOPE_SL1_ITEMS,
+  };
+}
+
+/**
+ * Executes IEC 62443-4-2 SL-1 physical & data-link verification directly on a connected
+ * STM32F411 BlackPill (`BFI-1`) hardware probe using sub-microsecond hardware timers.
+ */
+export async function runBfiHardwareAudit(options: {
+  map: ModbusRegisterMap;
+  bfiInfo: BfiHelloResponse;
+  portLabel: string;
+  serialConfig: Pick<SerialPortConfig, 'baudRate' | 'dataBits' | 'parity' | 'stopBits'>;
+  transport: BfiWireTransport;
+  intensity?: BfiAuditIntensity;
+  signal?: AbortSignal;
+  onProgress?: (progress: AuditRunProgress) => void;
+  onRawLine?: (line: string) => void;
+}): Promise<Iec62443AuditReport> {
+  const {
+    map,
+    bfiInfo,
+    portLabel,
+    serialConfig,
+    transport,
+    intensity = 'standard',
+    signal,
+    onProgress,
+    onRawLine,
+  } = options;
+  const preset = BFI_AUDIT_PRESETS[intensity];
+  const sid = map.slaveId || 1;
+  const baud = serialConfig.baudRate || 115200;
+  const parity = serialConfig.parity || 'none';
+  const stopBits = serialConfig.stopBits || 1;
+  const { t15Us, t35Us, suggestedGapsUs } = computeModbusTimingBounds(baud, parity, stopBits);
+
+  const healthEntry = map.entries[0];
+  const reqHex = buildBfiModbusReadHex(
+    sid,
+    healthEntry?.table || 'holding',
+    healthEntry?.address ?? 0,
+    1
+  );
+
+  const startedAt = Date.now();
+  const totalSteps = 7;
+  let totalFramesSent = 0;
+  const results: SecurityTestCaseResult[] = [];
+
+  const emit = (completed: number, name: string, pendingFrames = 0) => {
+    onProgress?.({
+      completed,
+      total: totalSteps,
+      currentName: name,
+      framesSent: totalFramesSent + pendingFrames,
+    });
+  };
+
+  // 1. Baseline Turnaround Timing Profile
+  emit(1, `BFI-1 · Microsecond Turnaround Baseline (${preset.timingCycles.toLocaleString()} Cycles)`);
+  if (!signal?.aborted) {
+    const t0 = Date.now();
+    const res = await bfiRunStressTest(
+      transport,
+      {
+        mode: 'timing_profile',
+        baud,
+        parity,
+        stop_bits: stopBits,
+        slave: sid,
+        req_hex: reqHex,
+        cycles: preset.timingCycles,
+        timeout_ms: Math.max(120, map.responseTimeoutMs || 250),
+      },
+      {
+        onRawLine,
+        onProgress: (p) =>
+          emit(1, `BFI-1 · Turnaround Baseline (${p.done.toLocaleString()}/${p.total.toLocaleString()})`, p.done),
+      },
+      signal
+    );
+    const executed = res.cycles ?? preset.timingCycles;
+    totalFramesSent += executed;
+    const passed = res.ok && (res.ok_count ?? 0) > 0;
+    results.push({
+      id: 'bfi-timing-profile',
+      crId: 'CR 7.1',
+      frTitle: 'FR 7 · Resource Availability',
+      name: `BFI-1 Microsecond RS-485 Turnaround Characterization (${executed.toLocaleString()} Cycles)`,
+      description:
+        'Measures DE-drop to RX falling start-bit latency on USART2 using the BlackPill 96 MHz DWT cycle counter.',
+      status: passed ? 'PASS' : 'FAIL',
+      durationMs: Date.now() - t0,
+      framesSent: executed,
+      probeTarget: `Slave ${sid} · ${bfiInfo.board} (${baud} bps)`,
+      txHex: `${executed.toLocaleString()}x ${reqHex}`,
+      rxHex: `min ${res.min_turnaround_us ?? 0} µs · avg ${res.avg_turnaround_us ?? 0} µs · p95 ${res.p95_turnaround_us ?? 0} µs · max ${res.max_turnaround_us ?? 0} µs`,
+      finding: passed
+        ? `Target answered ${res.ok_count}/${executed} polls with ${res.p95_turnaround_us} µs p95 turnaround and ${res.jitter_us} µs total jitter.`
+        : `Baseline probe recorded ${res.timeout_count ?? 0} timeouts and ${res.crc_error_count ?? 0} CRC errors.`,
+      remediation: passed ? 'No action required.' : 'Verify RS-485 A/B polarity, 120 Ω termination, and baud/parity match.',
+    });
+  }
+
+  // 2. Hardware 1.5T / 3.5T Intra-Frame Gap Sweep
+  emit(2, 'BFI-1 · Hardware 1.5T / 3.5T Intra-Frame Stall Sweep');
+  if (!signal?.aborted) {
+    const t0 = Date.now();
+    const res = await bfiRunStressTest(
+      transport,
+      {
+        mode: 'intra_frame_gap',
+        baud,
+        parity,
+        stop_bits: stopBits,
+        slave: sid,
+        req_hex: reqHex,
+        health_hex: reqHex,
+        split_at: 4,
+        gap_us_list: suggestedGapsUs,
+        timeout_ms: Math.max(120, map.responseTimeoutMs || 250),
+      },
+      { onRawLine },
+      signal
+    );
+    totalFramesSent += (suggestedGapsUs.length || 5) + 1;
+    const acceptedOver = res.accepted_over_t35 ?? 0;
+    const status = !res.post_health_ok ? 'FAIL' : acceptedOver > 0 ? 'WARN' : 'PASS';
+    results.push({
+      id: 'bfi-intra-frame-gap',
+      crId: 'CR 3.5',
+      frTitle: 'FR 3 · System Integrity',
+      name: 'Sub-Millisecond 1.5T / 3.5T Intra-Frame Gap Conformance',
+      description: `Splits valid ADU at byte 4 and injects exact hardware stalls (${suggestedGapsUs.join(', ')} µs; spec T1.5=${t15Us} µs, T3.5=${t35Us} µs).`,
+      status,
+      durationMs: Date.now() - t0,
+      framesSent: suggestedGapsUs.length + 1,
+      probeTarget: `Slave ${sid} · T1.5=${t15Us} µs / T3.5=${t35Us} µs`,
+      txHex: `Split@4 gaps: [${suggestedGapsUs.join(', ')}] µs`,
+      rxHex: `Accepted > T3.5: ${acceptedOver} · Post-health: ${res.post_health_ok ? 'OK' : 'FAIL'}`,
+      finding:
+        status === 'PASS'
+          ? `DUT strictly discarded frames split past T3.5 (${t35Us} µs) and passed post-sweep liveness.`
+          : status === 'WARN'
+            ? `DUT accepted ${acceptedOver} frame(s) with intra-character pauses exceeding T3.5 (${t35Us} µs) — lenient RTU framing timer.`
+            : 'DUT failed to recover after microsecond intra-frame gap sweep.',
+      remediation:
+        status === 'PASS'
+          ? 'No action required.'
+          : 'Enforce strict Modbus RTU 1.5T/3.5T inter-character idle timeout reset in the slave UART RX ISR.',
+    });
+  }
+
+  // 3. Hardware UART Break, Parity Inversion, Runt & CRC Faults
+  emit(3, 'BFI-1 · UART Break, Parity Inversion & Runt Faults');
+  if (!signal?.aborted) {
+    const t0 = Date.now();
+    const res = await bfiRunStressTest(
+      transport,
+      {
+        mode: 'uart_bit_faults',
+        baud,
+        parity,
+        stop_bits: stopBits,
+        slave: sid,
+        req_hex: reqHex,
+        health_hex: reqHex,
+        break_us: 2000,
+        timeout_ms: Math.max(120, map.responseTimeoutMs || 250),
+      },
+      { onRawLine },
+      signal
+    );
+    totalFramesSent += 8;
+    const allRecovered = res.vectors?.every((v) => v.recovered) ?? res.post_health_ok;
+    const allIgnored = res.vectors?.every((v) => v.fault_ignored) ?? true;
+    const status = !allRecovered ? 'FAIL' : !allIgnored ? 'WARN' : 'PASS';
+    results.push({
+      id: 'bfi-uart-faults',
+      crId: 'CR 3.1 / CR 3.5',
+      frTitle: 'FR 3 · System Integrity',
+      name: 'Physical UART BREAK, Parity Flip, Runt & CRC-16 Immunity',
+      description:
+        'Injects a 2000 µs hardware BREAK pulse, inverted UART parity bit, 2-byte runt frame, and corrupted CRC-16, checking DUT recovery after every fault.',
+      status,
+      durationMs: Date.now() - t0,
+      framesSent: 8,
+      probeTarget: `Slave ${sid} · 4 physical UART fault vectors`,
+      txHex: 'BREAK 2000µs | Inverted Parity | 2B Runt | Bad CRC-16',
+      rxHex: res.vectors
+        ? res.vectors.map((v) => `${v.name}: ${v.recovered ? 'OK' : 'FAIL'}`).join(' · ')
+        : `Post-health: ${res.post_health_ok ? 'OK' : 'FAIL'}`,
+      finding:
+        status === 'PASS'
+          ? 'DUT silently discarded every physical UART bit/framing fault and recovered cleanly on all 4 probes.'
+          : status === 'WARN'
+            ? 'DUT recovered cleanly, but responded unexpectedly to an inverted-parity/faulty frame.'
+            : 'DUT locked up or missed recovery check after physical UART fault injection.',
+      remediation:
+        status === 'PASS'
+          ? 'No action required.'
+          : 'Clear UART PE/FE/NE/ORE flags in the target error ISR and discard any frame containing UART parity or framing errors.',
+    });
+  }
+
+  // 4. Microsecond Turnaround Collision Injection
+  emit(4, `BFI-1 · Sub-Millisecond Turnaround Collision (${preset.collideCycles} Cycles)`);
+  if (!signal?.aborted) {
+    const t0 = Date.now();
+    const res = await bfiRunStressTest(
+      transport,
+      {
+        mode: 'turnaround_collide',
+        baud,
+        parity,
+        stop_bits: stopBits,
+        slave: sid,
+        req_hex: reqHex,
+        health_hex: reqHex,
+        collide_hex: '01030000FFFF',
+        delay_us: 250,
+        cycles: preset.collideCycles,
+        timeout_ms: Math.max(120, map.responseTimeoutMs || 250),
+      },
+      {
+        onRawLine,
+        onProgress: (p) =>
+          emit(4, `BFI-1 · Turnaround Collisions (${p.done}/${p.total})`, p.done * 2),
+      },
+      signal
+    );
+    const executed = res.cycles ?? preset.collideCycles;
+    const collideFrames = executed * 2 + 1;
+    totalFramesSent += collideFrames;
+    const passed = res.ok && res.post_health_ok;
+    results.push({
+      id: 'bfi-turnaround-collide',
+      crId: 'CR 7.1',
+      frTitle: 'FR 7 · Resource Availability',
+      name: `Deterministic Half-Duplex Turnaround Collision (${executed} Cycles @ 250 µs)`,
+      description:
+        `Catches the DUT RX start bit at ~20 ns resolution and asserts RS-485 DE=1 250 µs later mid-reply across ${executed} cycles.`,
+      status: passed ? 'PASS' : 'FAIL',
+      durationMs: Date.now() - t0,
+      framesSent: collideFrames,
+      probeTarget: `Slave ${sid} · ${executed} collisions @ 250 µs`,
+      txHex: `${executed}x ${reqHex} + [RX_EDGE + 250µs] -> 01030000FFFF`,
+      rxHex: `Edges caught: ${res.edges_caught ?? 0}/${executed} (slave TA ${res.min_turnaround_us ?? 0}–${res.max_turnaround_us ?? 0} µs) · Post: ${res.post_health_ok ? 'OK' : 'FAIL'}`,
+      finding: passed
+        ? `DUT survived all ${executed} mid-reply RS-485 collisions and passed post-collision health verification.`
+        : 'DUT stalled or failed recovery after deterministic mid-reply RS-485 bus collisions.',
+      remediation: passed
+        ? 'No action required.'
+        : 'Ensure target RS-485 driver resets RX/TX state cleanly after collision/overrun errors.',
+    });
+  }
+
+  // 5. Wire Saturation Burst
+  emit(5, `BFI-1 · Zero-Gap RS-485 Wire Saturation (${preset.saturationCycles.toLocaleString()} Frames)`);
+  if (!signal?.aborted) {
+    const t0 = Date.now();
+    const res = await bfiRunStressTest(
+      transport,
+      {
+        mode: 'line_saturation',
+        baud,
+        parity,
+        stop_bits: stopBits,
+        slave: sid,
+        req_hex: reqHex,
+        health_hex: reqHex,
+        inter_frame_us: 0,
+        cycles: preset.saturationCycles,
+        timeout_ms: Math.max(120, map.responseTimeoutMs || 250),
+      },
+      {
+        onRawLine,
+        onProgress: (p) =>
+          emit(
+            5,
+            `BFI-1 · Wire Saturation (${p.done.toLocaleString()}/${p.total.toLocaleString()} frames)`,
+            p.done
+          ),
+      },
+      signal
+    );
+    const executed = res.frames_sent ?? preset.saturationCycles;
+    totalFramesSent += executed + 1;
+    const passed = res.ok && res.post_health_ok;
+    results.push({
+      id: 'bfi-line-saturation',
+      crId: 'CR 7.1',
+      frTitle: 'FR 7 · Resource Availability',
+      name: `100%-Duty Wire-Saturation Stress Burst (${executed.toLocaleString()} Frames)`,
+      description:
+        `Streams ${executed.toLocaleString()} back-to-back mixed valid, bad-CRC, illegal-FC, and noise frames directly from BlackPill SRAM with zero inter-frame gap.`,
+      status: passed ? 'PASS' : 'FAIL',
+      durationMs: Date.now() - t0,
+      framesSent: executed + 1,
+      probeTarget: `Slave ${sid} · ${executed.toLocaleString()} saturated wire frames`,
+      txHex: `${executed.toLocaleString()}x mixed valid/badCRC/FC65/noise @ 0 µs gap`,
+      rxHex: `Elapsed ${res.elapsed_ms ?? 0} ms · Post-health: ${res.post_health_ok ? 'OK' : 'FAIL'} (${res.post_latency_us ?? 0} µs)`,
+      finding: passed
+        ? `Target absorbed ${executed.toLocaleString()} zero-gap frames in ${res.elapsed_ms ?? 0} ms and recovered cleanly (${res.post_latency_us ?? 0} µs).`
+        : 'Target failed post-saturation recovery poll (UART RX FIFO/DMA deadlock).',
+      remediation: passed ? 'No action required.' : 'Recover DMA/ring buffers cleanly on UART overrun and idle line reset.',
+    });
+  }
+
+  // 6. SRAM Seeded Protocol Mutation Fuzzer
+  emit(6, `BFI-1 · Seeded SRAM Protocol Mutation Fuzzer (${preset.fuzzCycles.toLocaleString()} Frames)`);
+  if (!signal?.aborted) {
+    const t0 = Date.now();
+    const res = await bfiRunStressTest(
+      transport,
+      {
+        mode: 'fuzz_sweep',
+        baud,
+        parity,
+        stop_bits: stopBits,
+        slave: sid,
+        req_hex: reqHex,
+        health_hex: reqHex,
+        cycles: preset.fuzzCycles,
+        seed: 0x5eed42a1,
+        timeout_ms: Math.max(120, map.responseTimeoutMs || 250),
+      },
+      {
+        onRawLine,
+        onProgress: (p) =>
+          emit(
+            6,
+            `BFI-1 · SRAM Mutation Fuzzer (${p.done.toLocaleString()}/${p.total.toLocaleString()} frames)`,
+            p.done
+          ),
+      },
+      signal
+    );
+    const executed = res.frames_sent ?? preset.fuzzCycles;
+    const ckptStride = executed >= 400 ? 100 : 40;
+    const ckptCount = Math.floor(Math.max(0, executed - 1) / ckptStride) + 1;
+    totalFramesSent += executed + ckptCount;
+    const passed = res.ok && res.post_health_ok && (res.checkpoint_fails ?? 0) === 0;
+    results.push({
+      id: 'bfi-fuzz-sweep',
+      crId: 'CR 3.5 / CR 7.2',
+      frTitle: 'FR 3 & FR 7 · Integrity & Resource Availability',
+      name: `MCU SRAM Seeded Protocol Mutation Fuzzer (${executed.toLocaleString()} Frames)`,
+      description:
+        `Transmits ${executed.toLocaleString()} seeded pseudo-random 4–264 B mutated ADUs directly on the wire with ${ckptCount} periodic liveness checkpoints.`,
+      status: passed ? 'PASS' : 'FAIL',
+      durationMs: Date.now() - t0,
+      framesSent: executed + ckptCount,
+      probeTarget: `Slave ${sid} · ${executed.toLocaleString()} mutated frames (4–264 B)`,
+      txHex: `Seed 0x5EED42A1 · ${executed.toLocaleString()}x mutated ADUs (4..264B)`,
+      rxHex: `Checkpoint fails: ${res.checkpoint_fails ?? 0} (${ckptCount} probes) · Post: ${res.post_health_ok ? 'OK' : 'FAIL'}`,
+      finding: passed
+        ? `DUT withstood all ${executed.toLocaleString()} SRAM-generated protocol mutations with zero checkpoint failures.`
+        : `DUT failed ${res.checkpoint_fails ?? 0} checkpoint(s) or post-fuzz recovery poll.`,
+      remediation: passed ? 'No action required.' : 'Validate frame lengths and bounds before dispatching Modbus PDU handlers.',
+    });
+  }
+
+  // 7. Cleartext Confidentiality Notice
+  emit(7, 'CR 4.1 · Cleartext Transport Assessment');
+  if (!signal?.aborted) {
+    results.push({
+      id: 'bfi-cr-4-1',
+      crId: 'CR 4.1',
+      frTitle: 'FR 4 · Data Confidentiality',
+      name: 'Transport Confidentiality (RS-485 Cleartext Assessment)',
+      description: 'Evaluates RS-485 serial wire confidentiality under IEC 62443-4-2 SL-1.',
+      status: 'WARN',
+      durationMs: 1,
+      framesSent: 0,
+      probeTarget: `RS-485 Bus (${baud} ${parity[0].toUpperCase()}${stopBits}) via ${bfiInfo.board}`,
+      finding:
+        'Modbus RTU transmits telemetry and control commands in cleartext over RS-485 with no native encryption.',
+      remediation:
+        'Acceptable for SL-1 when physical compensating controls (locked cabinet / protected conduit) or encrypted gateway boundaries are enforced.',
+    });
+  }
+
+  const passed = results.filter((r) => r.status === 'PASS').length;
+  const failed = results.filter((r) => r.status === 'FAIL').length;
+  const warnings = results.filter((r) => r.status === 'WARN').length;
+  const manual = OUT_OF_SCOPE_SL1_ITEMS.length;
+
+  const overallVerdict: SecurityOverallVerdict =
+    failed > 0
+      ? 'FAIL'
+      : warnings > 0
+        ? 'PASS_WITH_COMPENSATING_CONTROLS'
+        : 'PASS';
+
+  return {
+    reportId: `IEC62443-BFI1-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`,
+    generatedAt: Date.now(),
+    durationMs: Date.now() - startedAt,
+    totalFramesSent,
+    standard: 'IEC 62443-4-2 (SL-1)',
+    deviceName: `${map.name} (Verified via ${bfiInfo.board})`,
+    mapId: map.id,
+    slaveId: sid,
+    portLabel: `${portLabel} → ${bfiInfo.board}`,
+    serialParams: `${baud} 8${parity[0].toUpperCase()}${stopBits} (BFI-1 USART2)`,
     mappedPointsCount: map.entries.length,
     overallVerdict,
     summary: {

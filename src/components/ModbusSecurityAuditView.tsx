@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   Clock,
+  Cpu,
   FileDown,
   Lock,
   Printer,
@@ -11,6 +12,7 @@ import {
   Square,
   XCircle,
 } from 'lucide-react';
+import type { BfiAuditIntensity, BfiHelloResponse } from '../types/bfi';
 import type { ModbusRegisterMap } from '../types/modbus';
 import type {
   Iec62443AuditReport,
@@ -18,6 +20,7 @@ import type {
   SimulatorSecurityProfile,
 } from '../types/modbusSecurity';
 import type { SerialPortConfig } from '../types/serial';
+import { BFI_AUDIT_PRESETS, estimateBfiAuditPlan } from '../utils/bfiClient';
 import {
   type AuditRunProgress,
   estimateIec62443AuditPlan,
@@ -36,6 +39,9 @@ interface ModbusSecurityAuditViewProps {
   report: Iec62443AuditReport | null;
   errorMessage: string | null;
   isModbusSimulatorActive: boolean;
+  bfiInfo: BfiHelloResponse | null;
+  bfiIntensity: BfiAuditIntensity;
+  onChangeBfiIntensity: (intensity: BfiAuditIntensity) => void;
   simSecurityProfile: SimulatorSecurityProfile;
   onChangeSimSecurityProfile: (profile: SimulatorSecurityProfile) => void;
   onRunAudit: () => void;
@@ -75,6 +81,9 @@ export function ModbusSecurityAuditView({
   report,
   errorMessage,
   isModbusSimulatorActive,
+  bfiInfo,
+  bfiIntensity,
+  onChangeBfiIntensity,
   simSecurityProfile,
   onChangeSimSecurityProfile,
   onRunAudit,
@@ -98,6 +107,17 @@ export function ModbusSecurityAuditView({
   const estimate = useMemo(
     () => estimateIec62443AuditPlan(activeMap, serialConfig),
     [activeMap, serialConfig]
+  );
+
+  const bfiEstimate = useMemo(
+    () =>
+      estimateBfiAuditPlan(
+        bfiIntensity,
+        serialConfig.baudRate,
+        serialConfig.parity,
+        serialConfig.stopBits
+      ),
+    [bfiIntensity, serialConfig.baudRate, serialConfig.parity, serialConfig.stopBits]
   );
 
   const verdictMeta =
@@ -205,10 +225,48 @@ export function ModbusSecurityAuditView({
           </div>
         </div>
 
+        {/* BFI-1 Hardware Acceleration Banner + Depth Selector */}
+        {bfiInfo && (
+          <div className="flex flex-wrap items-center justify-between gap-3 text-[11px] rounded-md border border-sky-500/35 bg-sky-50/75 dark:bg-sky-950/30 px-3 py-2 text-sky-900 dark:text-sky-200">
+            <div className="flex items-start gap-2 max-w-2xl">
+              <Cpu className="w-3.5 h-3.5 shrink-0 mt-0.5 text-sky-600 dark:text-sky-400" />
+              <div>
+                <div>
+                  <span className="font-semibold">BlackPill BFI-1 Hardware Mode Active</span> ({bfiInfo.board} · FW {bfiInfo.fw}) — Executes microsecond 1.5T/3.5T stalls, UART BREAK/parity faults, 250 µs turnaround collisions, wire saturation, and SRAM mutation fuzzing on USART2.
+                </div>
+                <div className="opacity-80 mt-0.5">
+                  {BFI_AUDIT_PRESETS[bfiIntensity].description}
+                </div>
+              </div>
+            </div>
+
+            <div className="inline-flex items-center rounded-lg border border-sky-500/30 bg-white dark:bg-[#131A27] p-0.5 text-[11px] shrink-0">
+              <span className="px-2 text-slate-500 dark:text-slate-400 font-medium">
+                Depth:
+              </span>
+              {(['quick', 'standard', 'deep'] as const).map((tier) => (
+                <button
+                  key={tier}
+                  type="button"
+                  disabled={isRunning}
+                  onClick={() => onChangeBfiIntensity(tier)}
+                  className={`px-2 py-1 rounded font-medium transition-colors cursor-pointer disabled:opacity-50 ${
+                    bfiIntensity === tier
+                      ? 'bg-sky-600 text-white'
+                      : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  {BFI_AUDIT_PRESETS[tier].shortLabel}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
         {/* Advance Duration Estimate (explicit warning banner if > 60s) */}
         <div
           className={`flex flex-wrap items-center justify-between gap-2 text-[11px] rounded-md border px-3 py-2 ${
-            estimate.exceeds60sWarning
+            (bfiInfo ? bfiEstimate.estimatedSeconds > 60 : estimate.exceeds60sWarning)
               ? 'border-sky-500/35 bg-sky-50/70 dark:bg-sky-950/25 text-sky-900 dark:text-sky-200'
               : 'border-slate-200 dark:border-slate-800 bg-white/70 dark:bg-[#131A27]/70 text-slate-600 dark:text-slate-300'
           }`}
@@ -217,16 +275,23 @@ export function ModbusSecurityAuditView({
             <Clock className="w-3.5 h-3.5 shrink-0 text-sky-600 dark:text-sky-400" />
             <span>
               <span className="font-semibold">Estimated Duration:</span>{' '}
-              {formatDurationSec(estimate.typicalSeconds)} typical
-              {estimate.worstCaseSeconds > estimate.typicalSeconds + 3
-                ? ` · up to ${formatDurationSec(estimate.worstCaseSeconds)} if device silently drops unsupported probes`
-                : ''}
-              {estimate.exceeds60sWarning &&
-                ' (> 60s upper bound). The UI stays responsive and you can abort at any time.'}
+              {bfiInfo
+                ? `${formatDurationSec(bfiEstimate.estimatedSeconds)} hardware-accelerated wire run at ${serialConfig.baudRate} bps`
+                : `${formatDurationSec(estimate.typicalSeconds)} typical${
+                    estimate.worstCaseSeconds > estimate.typicalSeconds + 3
+                      ? ` · up to ${formatDurationSec(estimate.worstCaseSeconds)} if device silently drops unsupported probes`
+                      : ''
+                  }${
+                    estimate.exceeds60sWarning
+                      ? ' (> 60s upper bound). The UI stays responsive and you can abort at any time.'
+                      : ''
+                  }`}
             </span>
           </div>
-          <span className="font-mono text-slate-500 dark:text-slate-400">
-            ~{estimate.totalFramesEstimated} frames total
+          <span className="font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+            {bfiInfo
+              ? `7 hardware suites (~${bfiEstimate.totalFrames.toLocaleString()} frames)`
+              : `~${estimate.totalFramesEstimated.toLocaleString()} frames total`}
           </span>
         </div>
 
