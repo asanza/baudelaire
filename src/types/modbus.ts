@@ -71,3 +71,20 @@ export interface ModbusPollStats {
   lastLatencyMs: number | null;
   lastPollAt: number | null;
 }
+
+export type ModbusWireLogStatus = 'ok' | 'timeout' | 'crc_error' | 'exception' | 'tx_error';
+
+export interface ModbusWireLogEntry {
+  id: string;
+  timestamp: number;
+  kind: 'poll' | 'write' | 'passive';
+  slaveId: number;
+  fc: number;
+  targetLabel: string;
+  status: ModbusWireLogStatus;
+  statusDetail: string;
+  latencyMs: number;
+  txHex: string;
+  rxHex: string;
+}
+

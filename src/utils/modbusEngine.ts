@@ -606,7 +606,11 @@ export function parseModbusWriteAck(
   bytes: number[],
   expectedSlaveId: number,
   expectedFc: number
-): { kind: 'ok' | 'exception' | 'crc_error' | 'invalid'; exceptionMessage?: string } {
+): {
+  kind: 'ok' | 'exception' | 'crc_error' | 'invalid';
+  exceptionCode?: number;
+  exceptionMessage?: string;
+} {
   if (bytes.length < 5) return { kind: 'invalid' };
   if (!verifyModbusCrc16(bytes)) return { kind: 'crc_error' };
   if (bytes[0] !== expectedSlaveId) return { kind: 'invalid' };
@@ -615,6 +619,7 @@ export function parseModbusWriteAck(
     const code = bytes[2];
     return {
       kind: 'exception',
+      exceptionCode: code,
       exceptionMessage: MODBUS_EXCEPTION_CODES[code] || `Exception 0x${code.toString(16).toUpperCase()}`,
     };
   }

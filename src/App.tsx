@@ -18,6 +18,7 @@ import type {
   ModbusPollStats,
   ModbusRegisterEntry,
   ModbusRegisterMap,
+  ModbusWireLogEntry,
 } from './types/modbus';
 import type { Iec62443AuditReport, SimulatorSecurityProfile } from './types/modbusSecurity';
 import type { PlotProfile, PlotSamplePoint, PlotXAxisMode } from './types/plotter';
@@ -40,6 +41,7 @@ import {
   decodeBatchResponseValues,
   decodePassiveResponseWithQuery,
   encodeModbusEntryWriteWords,
+  formatModbusAddressHex,
   parseModbusReadResponse,
   parseModbusWriteAck,
   parsePassiveMasterReadRequest,
@@ -63,6 +65,7 @@ import {
   exportSessionToJson,
   exportSessionToText,
   formatAsciiPrintable,
+  formatHexBytes,
   parseHexInput,
   triggerFileDownload,
 } from './utils/serialProtocol';
@@ -193,6 +196,15 @@ export default function App() {
     ok: boolean;
     message: string;
   } | null>(null);
+  const [modbusWireLogs, setModbusWireLogs] = useState<ModbusWireLogEntry[]>([]);
+
+  const appendModbusWireLog = useCallback((entry: Omit<ModbusWireLogEntry, 'id'>) => {
+    const full: ModbusWireLogEntry = {
+      ...entry,
+      id: `mw-${entry.timestamp}-${Math.random().toString(36).slice(2, 7)}`,
+    };
+    setModbusWireLogs((prev) => [full, ...prev.slice(0, 249)]);
+  }, []);
 
   // IEC 62443-4-2 SL-1 Security Audit State
   const [auditRunning, setAuditRunning] = useState(false);
@@ -680,22 +692,22 @@ export default function App() {
     }
   }, []);
 
-  const awaitModbusReply = useCallback(
+  const awaitModbusReplyWithRaw = useCallback(
     <T extends { kind: string }>(
       timeoutMs: number,
       evaluator: (accumulated: number[]) => T | null
-    ): Promise<T | null> => {
+    ): Promise<{ parsed: T | null; rawBytes: number[] }> => {
       return new Promise((resolve) => {
         const buffer: number[] = [];
         let settled = false;
         let timer = 0;
 
-        const finish = (res: T | null) => {
+        const finish = (parsed: T | null) => {
           if (settled) return;
           settled = true;
           window.clearTimeout(timer);
           frameListenersRef.current.delete(onFrame);
-          resolve(res);
+          resolve({ parsed, rawBytes: [...buffer] });
         };
 
         const onFrame = (frame: SerialFrame) => {
@@ -728,8 +740,10 @@ export default function App() {
           batch.startAddress,
           batch.quantity
         );
+        const txHex = formatHexBytes(reqBytes);
+        const targetLabel = `${batch.table.toUpperCase()} ${formatModbusAddressHex(batch.startAddress)}–${formatModbusAddressHex(batch.startAddress + batch.quantity - 1)} (${batch.quantity})`;
         const startTs = Date.now();
-        const waitPromise = awaitModbusReply(map.responseTimeoutMs, (acc) => {
+        const waitPromise = awaitModbusReplyWithRaw(map.responseTimeoutMs, (acc) => {
           const parsed = parseModbusReadResponse(acc, batch.slaveId, batch.fc, batch.quantity);
           if (parsed.kind === 'invalid') return null;
           return parsed;
@@ -737,29 +751,115 @@ export default function App() {
 
         try {
           await sendBytesToPort(reqBytes);
-        } catch {
+        } catch (err) {
+          appendModbusWireLog({
+            timestamp: Date.now(),
+            kind: 'poll',
+            slaveId: batch.slaveId,
+            fc: batch.fc,
+            targetLabel,
+            status: 'tx_error',
+            statusDetail: err instanceof Error ? err.message : 'TX failed',
+            latencyMs: Date.now() - startTs,
+            txHex,
+            rxHex: '',
+          });
           break;
         }
 
-        const parsed = await waitPromise;
+        const { parsed, rawBytes } = await waitPromise;
         const latency = Date.now() - startTs;
+        const rxHex = formatHexBytes(rawBytes);
+
+        const markBatchError = (errorText: string) => {
+          const now = Date.now();
+          setModbusLiveValues((prev) => {
+            const next = { ...prev };
+            for (const entry of batch.entries) {
+              const existing = prev[entry.id];
+              next[entry.id] = existing
+                ? { ...existing, updatedAt: now, severity: 'fault', errorText }
+                : {
+                    entryId: entry.id,
+                    updatedAt: now,
+                    rawHex: '—',
+                    displayValue: errorText,
+                    severity: 'fault',
+                    errorText,
+                  };
+            }
+            return next;
+          });
+        };
 
         if (!parsed) {
+          const detail =
+            rawBytes.length > 0
+              ? `Timeout (partial/unexpected ${rawBytes.length} B rx)`
+              : 'Timeout (0 B rx)';
           setModbusPollStats((prev) => ({
             ...prev,
             timeoutCount: prev.timeoutCount + 1,
           }));
+          appendModbusWireLog({
+            timestamp: Date.now(),
+            kind: 'poll',
+            slaveId: batch.slaveId,
+            fc: batch.fc,
+            targetLabel,
+            status: 'timeout',
+            statusDetail: detail,
+            latencyMs: latency,
+            txHex,
+            rxHex,
+          });
+          markBatchError(rawBytes.length > 0 ? `Timeout (${rawBytes.length} B rx)` : 'Timeout (no reply)');
         } else if (parsed.kind === 'crc_error') {
           setModbusPollStats((prev) => ({
             ...prev,
             crcErrorCount: prev.crcErrorCount + 1,
           }));
+          appendModbusWireLog({
+            timestamp: Date.now(),
+            kind: 'poll',
+            slaveId: batch.slaveId,
+            fc: batch.fc,
+            targetLabel,
+            status: 'crc_error',
+            statusDetail: 'CRC-16 Mismatch',
+            latencyMs: latency,
+            txHex,
+            rxHex,
+          });
+          markBatchError('CRC-16 Mismatch');
         } else if (parsed.kind === 'exception') {
+          const excHex =
+            parsed.exceptionCode !== undefined
+              ? `0x${parsed.exceptionCode.toString(16).toUpperCase().padStart(2, '0')}`
+              : '';
+          const excDetail = parsed.exceptionMessage
+            ? excHex
+              ? `Exception ${excHex} · ${parsed.exceptionMessage}`
+              : parsed.exceptionMessage
+            : 'Modbus Exception';
           setModbusPollStats((prev) => ({
             ...prev,
             exceptionCount: prev.exceptionCount + 1,
             lastLatencyMs: latency,
           }));
+          appendModbusWireLog({
+            timestamp: Date.now(),
+            kind: 'poll',
+            slaveId: batch.slaveId,
+            fc: batch.fc,
+            targetLabel,
+            status: 'exception',
+            statusDetail: excDetail,
+            latencyMs: latency,
+            txHex,
+            rxHex,
+          });
+          markBatchError(excDetail);
         } else {
           const decoded = decodeBatchResponseValues(
             batch,
@@ -774,12 +874,24 @@ export default function App() {
             lastLatencyMs: latency,
             lastPollAt: Date.now(),
           }));
+          appendModbusWireLog({
+            timestamp: Date.now(),
+            kind: 'poll',
+            slaveId: batch.slaveId,
+            fc: batch.fc,
+            targetLabel,
+            status: 'ok',
+            statusDetail: `OK (${rawBytes.length} B rx)`,
+            latencyMs: latency,
+            txHex,
+            rxHex,
+          });
         }
 
         await new Promise((r) => window.setTimeout(r, 25));
       }
     });
-  }, [awaitModbusReply, runModbusTransaction, sendBytesToPort]);
+  }, [appendModbusWireLog, awaitModbusReplyWithRaw, runModbusTransaction, sendBytesToPort]);
 
   // Periodic Modbus polling loop
   useEffect(() => {
@@ -822,30 +934,123 @@ export default function App() {
 
     await runModbusTransaction(async () => {
       const req = buildModbusWriteSingleCoilRequest(sid, entry.address, value);
-      const waitPromise = awaitModbusReply(map.responseTimeoutMs, (acc) => {
+      const txHex = formatHexBytes(req);
+      const targetLabel = `${entry.meaning} (${formatModbusAddressHex(entry.address)})`;
+      const startTs = Date.now();
+      const waitPromise = awaitModbusReplyWithRaw(map.responseTimeoutMs, (acc) => {
         const ack = parseModbusWriteAck(acc, sid, 0x05);
         return ack.kind === 'invalid' ? null : ack;
       });
       try {
         await sendBytesToPort(req);
-        const ack = await waitPromise;
+        const { parsed: ack, rawBytes } = await waitPromise;
+        const latency = Date.now() - startTs;
+        const rxHex = formatHexBytes(rawBytes);
+
         if (!ack) {
+          const detail =
+            rawBytes.length > 0
+              ? `Timeout (partial/unexpected ${rawBytes.length} B rx)`
+              : 'Timeout (0 B rx)';
+          setModbusPollStats((prev) => ({ ...prev, timeoutCount: prev.timeoutCount + 1 }));
+          appendModbusWireLog({
+            timestamp: Date.now(),
+            kind: 'write',
+            slaveId: sid,
+            fc: 0x05,
+            targetLabel,
+            status: 'timeout',
+            statusDetail: detail,
+            latencyMs: latency,
+            txHex,
+            rxHex,
+          });
           setModbusWriteNotice({ ok: false, message: `Write timeout (${entry.meaning})` });
         } else if (ack.kind === 'ok') {
+          setModbusPollStats((prev) => ({
+            ...prev,
+            okCount: prev.okCount + 1,
+            lastLatencyMs: latency,
+          }));
+          appendModbusWireLog({
+            timestamp: Date.now(),
+            kind: 'write',
+            slaveId: sid,
+            fc: 0x05,
+            targetLabel,
+            status: 'ok',
+            statusDetail: `Write ${value ? 'ON' : 'OFF'} acknowledged`,
+            latencyMs: latency,
+            txHex,
+            rxHex,
+          });
           setModbusWriteNotice({
             ok: true,
             message: `${entry.meaning} → ${value ? 'ON' : 'OFF'}`,
           });
-        } else {
+        } else if (ack.kind === 'crc_error') {
+          setModbusPollStats((prev) => ({ ...prev, crcErrorCount: prev.crcErrorCount + 1 }));
+          appendModbusWireLog({
+            timestamp: Date.now(),
+            kind: 'write',
+            slaveId: sid,
+            fc: 0x05,
+            targetLabel,
+            status: 'crc_error',
+            statusDetail: 'CRC-16 Mismatch',
+            latencyMs: latency,
+            txHex,
+            rxHex,
+          });
           setModbusWriteNotice({
             ok: false,
-            message: ack.exceptionMessage || `Write rejected (${ack.kind})`,
+            message: 'Write reply failed CRC-16 check',
+          });
+        } else {
+          const excHex =
+            ack.exceptionCode !== undefined
+              ? `0x${ack.exceptionCode.toString(16).toUpperCase().padStart(2, '0')}`
+              : '';
+          const detail = ack.exceptionMessage
+            ? excHex
+              ? `Exception ${excHex} · ${ack.exceptionMessage}`
+              : ack.exceptionMessage
+            : `Write rejected (${ack.kind})`;
+          setModbusPollStats((prev) => ({ ...prev, exceptionCount: prev.exceptionCount + 1 }));
+          appendModbusWireLog({
+            timestamp: Date.now(),
+            kind: 'write',
+            slaveId: sid,
+            fc: 0x05,
+            targetLabel,
+            status: 'exception',
+            statusDetail: detail,
+            latencyMs: latency,
+            txHex,
+            rxHex,
+          });
+          setModbusWriteNotice({
+            ok: false,
+            message: detail,
           });
         }
       } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Write failed';
+        appendModbusWireLog({
+          timestamp: Date.now(),
+          kind: 'write',
+          slaveId: sid,
+          fc: 0x05,
+          targetLabel,
+          status: 'tx_error',
+          statusDetail: msg,
+          latencyMs: Date.now() - startTs,
+          txHex,
+          rxHex: '',
+        });
         setModbusWriteNotice({
           ok: false,
-          message: err instanceof Error ? err.message : 'Write failed',
+          message: msg,
         });
       } finally {
         setModbusWriteBusyId(null);
@@ -875,30 +1080,123 @@ export default function App() {
       const req = isSingle
         ? buildModbusWriteSingleRegisterRequest(sid, entry.address, encoded.words[0])
         : buildModbusWriteMultipleRegistersRequest(sid, entry.address, encoded.words);
-      const waitPromise = awaitModbusReply(map.responseTimeoutMs, (acc) => {
+      const txHex = formatHexBytes(req);
+      const targetLabel = `${entry.meaning} (${formatModbusAddressHex(entry.address)})`;
+      const startTs = Date.now();
+      const waitPromise = awaitModbusReplyWithRaw(map.responseTimeoutMs, (acc) => {
         const ack = parseModbusWriteAck(acc, sid, expectedFc);
         return ack.kind === 'invalid' ? null : ack;
       });
       try {
         await sendBytesToPort(req);
-        const ack = await waitPromise;
+        const { parsed: ack, rawBytes } = await waitPromise;
+        const latency = Date.now() - startTs;
+        const rxHex = formatHexBytes(rawBytes);
+
         if (!ack) {
+          const detail =
+            rawBytes.length > 0
+              ? `Timeout (partial/unexpected ${rawBytes.length} B rx)`
+              : 'Timeout (0 B rx)';
+          setModbusPollStats((prev) => ({ ...prev, timeoutCount: prev.timeoutCount + 1 }));
+          appendModbusWireLog({
+            timestamp: Date.now(),
+            kind: 'write',
+            slaveId: sid,
+            fc: expectedFc,
+            targetLabel,
+            status: 'timeout',
+            statusDetail: detail,
+            latencyMs: latency,
+            txHex,
+            rxHex,
+          });
           setModbusWriteNotice({ ok: false, message: `Write timeout (${entry.meaning})` });
         } else if (ack.kind === 'ok') {
+          setModbusPollStats((prev) => ({
+            ...prev,
+            okCount: prev.okCount + 1,
+            lastLatencyMs: latency,
+          }));
+          appendModbusWireLog({
+            timestamp: Date.now(),
+            kind: 'write',
+            slaveId: sid,
+            fc: expectedFc,
+            targetLabel,
+            status: 'ok',
+            statusDetail: `Wrote ${rawInput.trim()}`,
+            latencyMs: latency,
+            txHex,
+            rxHex,
+          });
           setModbusWriteNotice({
             ok: true,
             message: `Wrote ${rawInput.trim()} to ${entry.meaning}`,
           });
-        } else {
+        } else if (ack.kind === 'crc_error') {
+          setModbusPollStats((prev) => ({ ...prev, crcErrorCount: prev.crcErrorCount + 1 }));
+          appendModbusWireLog({
+            timestamp: Date.now(),
+            kind: 'write',
+            slaveId: sid,
+            fc: expectedFc,
+            targetLabel,
+            status: 'crc_error',
+            statusDetail: 'CRC-16 Mismatch',
+            latencyMs: latency,
+            txHex,
+            rxHex,
+          });
           setModbusWriteNotice({
             ok: false,
-            message: ack.exceptionMessage || `Write rejected (${ack.kind})`,
+            message: 'Write reply failed CRC-16 check',
+          });
+        } else {
+          const excHex =
+            ack.exceptionCode !== undefined
+              ? `0x${ack.exceptionCode.toString(16).toUpperCase().padStart(2, '0')}`
+              : '';
+          const detail = ack.exceptionMessage
+            ? excHex
+              ? `Exception ${excHex} · ${ack.exceptionMessage}`
+              : ack.exceptionMessage
+            : `Write rejected (${ack.kind})`;
+          setModbusPollStats((prev) => ({ ...prev, exceptionCount: prev.exceptionCount + 1 }));
+          appendModbusWireLog({
+            timestamp: Date.now(),
+            kind: 'write',
+            slaveId: sid,
+            fc: expectedFc,
+            targetLabel,
+            status: 'exception',
+            statusDetail: detail,
+            latencyMs: latency,
+            txHex,
+            rxHex,
+          });
+          setModbusWriteNotice({
+            ok: false,
+            message: detail,
           });
         }
       } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Write failed';
+        appendModbusWireLog({
+          timestamp: Date.now(),
+          kind: 'write',
+          slaveId: sid,
+          fc: expectedFc,
+          targetLabel,
+          status: 'tx_error',
+          statusDetail: msg,
+          latencyMs: Date.now() - startTs,
+          txHex,
+          rxHex: '',
+        });
         setModbusWriteNotice({
           ok: false,
-          message: err instanceof Error ? err.message : 'Write failed',
+          message: msg,
         });
       } finally {
         setModbusWriteBusyId(null);
@@ -1299,6 +1597,7 @@ export default function App() {
               activeMap={activeModbusMap}
               liveValues={modbusLiveValues}
               pollStats={modbusPollStats}
+              wireLogs={modbusWireLogs}
               isPolling={modbusPolling}
               isConnected={isConnected}
               passiveMode={config.passiveMode}
@@ -1328,6 +1627,7 @@ export default function App() {
               onOpenConfig={() => setModbusConfigOpen(true)}
               onTogglePolling={() => setModbusPolling((p) => !p)}
               onPollOnce={() => void pollModbusOnce()}
+              onClearWireLogs={() => setModbusWireLogs([])}
               onWriteCoil={(entry, val) => void handleModbusWriteCoil(entry, val)}
               onWriteRegister={(entry, raw) => void handleModbusWriteRegister(entry, raw)}
               onConnectClick={() => void handleConnectToggle()}
