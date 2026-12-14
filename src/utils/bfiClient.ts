@@ -35,6 +35,7 @@ export const BFI_MODE_LIMITS: Record<
   line_saturation: { defaultCycles: 5000, maxCycles: 100000 },
   fuzz_sweep: { defaultCycles: 2500, maxCycles: 50000 },
   bus_short: { defaultCycles: 1, maxCycles: 1 },
+  batch_replay: { defaultCycles: 64, maxCycles: 64 },
 };
 
 export interface BfiAuditPresetConfig {
@@ -46,44 +47,50 @@ export interface BfiAuditPresetConfig {
   collideCycles: number;
   saturationCycles: number;
   fuzzCycles: number;
+  grammarBatchFrames: number;
 }
 
 export const BFI_AUDIT_PRESETS: Record<BfiAuditIntensity, BfiAuditPresetConfig> = {
   quick: {
     id: 'quick',
     label: 'Quick Smoke',
-    shortLabel: 'Quick (~1.2k)',
+    shortLabel: 'Quick (~1.3k)',
     description: 'Fast bench sanity check for iterative firmware debugging.',
     timingCycles: 150,
     collideCycles: 30,
     saturationCycles: 600,
     fuzzCycles: 400,
+    grammarBatchFrames: 96,
   },
   standard: {
     id: 'standard',
     label: 'Standard Audit (Recommended)',
-    shortLabel: 'Standard Audit (~8.9k)',
+    shortLabel: 'Standard Audit (~9.1k)',
     description:
-      'Audit-defensible IEC 62443-4-2 SL-1 baseline: 1,000-cycle p95 jitter sample, 200 collision tests, 5,000-frame zero-gap burst, and 2,500-frame fuzzer.',
+      'Audit-defensible IEC 62443-4-2 SL-1 baseline: 1,000-cycle p95 jitter sample, 200 collision tests, 5,000-frame zero-gap burst, 2,500-frame SRAM fuzzer, and streamed grammar verification batches.',
     timingCycles: 1000,
     collideCycles: 200,
     saturationCycles: 5000,
     fuzzCycles: 2500,
+    grammarBatchFrames: 192,
   },
   deep: {
     id: 'deep',
     label: 'Deep Endurance Soak',
-    shortLabel: 'Deep Soak (~35.5k)',
+    shortLabel: 'Deep Soak (~35.9k)',
     description:
-      'Extended pre-certification endurance soak: 2,500 timing cycles, 500 collisions, 20,000 saturation frames, and 12,000 fuzzed ADUs.',
+      'Extended pre-certification endurance soak: 2,500 timing cycles, 500 collisions, 20,000 saturation frames, 12,000 fuzzed ADUs, and expanded grammar verification batches.',
     timingCycles: 2500,
     collideCycles: 500,
     saturationCycles: 20000,
     fuzzCycles: 12000,
+    grammarBatchFrames: 384,
   },
 };
 
-export function estimateBfiDurationMs(req: Pick<BfiRunRequest, 'mode' | 'baud' | 'parity' | 'stop_bits' | 'cycles' | 'inter_frame_us' | 'timeout_ms'>): number {
+export function estimateBfiDurationMs(
+  req: Pick<BfiRunRequest, 'mode' | 'baud' | 'parity' | 'stop_bits' | 'cycles' | 'inter_frame_us' | 'timeout_ms' | 'verify_replies'>
+): number {
   const safeBaud = Math.max(300, req.baud || 115200);
   const { charUs, t35Us } = computeModbusTimingBounds(
     safeBaud,
@@ -112,6 +119,13 @@ export function estimateBfiDurationMs(req: Pick<BfiRunRequest, 'mode' | 'baud' |
           ckpts * (16 * charMs + t35Ms + 3)
       );
     }
+    case 'batch_replay': {
+      const perFrameMs =
+        req.verify_replies === false
+          ? 16 * charMs + (req.inter_frame_us || 0) / 1000
+          : 16 * charMs + Math.max(8, (req.timeout_ms || 45) * 0.45) + t35Ms + 0.5;
+      return Math.round(cycles * perFrameMs + 400);
+    }
     case 'bus_short':
       return 2500;
   }
@@ -126,13 +140,15 @@ export function estimateBfiAuditPlan(
   const preset = BFI_AUDIT_PRESETS[intensity];
   const { suggestedGapsUs } = computeModbusTimingBounds(baud, parity, stopBits);
   const fuzzCkpts = preset.fuzzCycles >= 400 ? Math.floor(preset.fuzzCycles / 100) : Math.floor(preset.fuzzCycles / 40);
+  const grammarBatches = Math.max(1, Math.ceil(preset.grammarBatchFrames / 64));
   const totalFrames =
     preset.timingCycles +
     (suggestedGapsUs.length + 1) +
     8 +
     (preset.collideCycles * 2 + 1) +
     (preset.saturationCycles + 1) +
-    (preset.fuzzCycles + fuzzCkpts + 1);
+    (preset.fuzzCycles + fuzzCkpts + 1) +
+    (preset.grammarBatchFrames + grammarBatches);
 
   const ms =
     estimateBfiDurationMs({ mode: 'timing_profile', baud, parity, stop_bits: stopBits, cycles: preset.timingCycles }) +
@@ -140,11 +156,20 @@ export function estimateBfiAuditPlan(
     1200 +
     estimateBfiDurationMs({ mode: 'turnaround_collide', baud, parity, stop_bits: stopBits, cycles: preset.collideCycles }) +
     estimateBfiDurationMs({ mode: 'line_saturation', baud, parity, stop_bits: stopBits, cycles: preset.saturationCycles }) +
-    estimateBfiDurationMs({ mode: 'fuzz_sweep', baud, parity, stop_bits: stopBits, cycles: preset.fuzzCycles });
+    estimateBfiDurationMs({ mode: 'fuzz_sweep', baud, parity, stop_bits: stopBits, cycles: preset.fuzzCycles }) +
+    estimateBfiDurationMs({
+      mode: 'batch_replay',
+      baud,
+      parity,
+      stop_bits: stopBits,
+      cycles: preset.grammarBatchFrames,
+      verify_replies: true,
+      timeout_ms: 45,
+    });
 
   return {
     totalFrames,
-    estimatedSeconds: Math.max(4, Math.round(ms / 1000)),
+    estimatedSeconds: Math.max(5, Math.round(ms / 1000)),
   };
 }
 
@@ -188,6 +213,44 @@ export function buildBfiModbusReadHex(
   ];
   const [lo, hi] = computeModbusCrc16(pdu);
   return formatHexBytes([...pdu, lo, hi]).replace(/\s+/g, '');
+}
+
+/**
+ * Splits arbitrary byte-frame vectors into semicolon-delimited hex batches that stay
+ * within the BFI-1 firmware static arena (<=64 frames, <=2200 binary bytes / ~4500 JSON chars).
+ */
+export function packBfiBatchHex(
+  frames: number[][],
+  maxFramesPerBatch = 64,
+  maxBinaryBytes = 2200
+): Array<{ frames: number[][]; framesHex: string }> {
+  const batches: Array<{ frames: number[][]; framesHex: string }> = [];
+  let current: number[][] = [];
+  let currentBytes = 0;
+
+  const flush = () => {
+    if (current.length === 0) return;
+    const framesHex = current
+      .map((f) => f.map((b) => (b & 0xff).toString(16).padStart(2, '0').toUpperCase()).join(''))
+      .join(';');
+    batches.push({ frames: current, framesHex });
+    current = [];
+    currentBytes = 0;
+  };
+
+  for (const frame of frames) {
+    if (frame.length === 0 || frame.length > 264) continue;
+    if (
+      current.length >= maxFramesPerBatch ||
+      currentBytes + frame.length > maxBinaryBytes
+    ) {
+      flush();
+    }
+    current.push(frame);
+    currentBytes += frame.length;
+  }
+  flush();
+  return batches;
 }
 
 export function encodeNdjsonCommand(payload: Record<string, unknown>): number[] {

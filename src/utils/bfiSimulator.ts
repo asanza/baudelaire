@@ -1,6 +1,7 @@
 import type { BfiModeId, BfiRunRequest } from '../types/bfi';
 import type { SimulatorSecurityProfile } from '../types/modbusSecurity';
 import { computeModbusTimingBounds } from './bfiClient';
+import { computeModbusCrc16, verifyModbusCrc16 } from './serialProtocol';
 
 /**
  * Simulates a WeAct BlackPill STM32F411CEU6 running the Zephyr BFI-1 firmware
@@ -82,6 +83,7 @@ export class BfiBlackpillSimulator {
               'line_saturation',
               'fuzz_sweep',
               'bus_short',
+              'batch_replay',
               'pin_check',
             ],
           })
@@ -349,11 +351,120 @@ export class BfiBlackpillSimulator {
                 frames_sent: cycles,
                 seed: req.seed || 0x5eed42a1,
                 checkpoint_fails: 0,
+                first_fail_from: 0,
+                first_fail_to: 0,
                 post_health_ok: true,
                 post_latency_us: 462,
               })
             );
           }
+        });
+      }
+      return;
+    }
+
+    if (mode === 'batch_replay') {
+      const rawFrames = (req.frames_hex || '')
+        .split(/[;,|]+/)
+        .map((s) => s.replace(/[^0-9a-fA-F]/g, ''))
+        .filter((s) => s.length >= 2)
+        .slice(0, 64)
+        .map((hex) => {
+          const bytes: number[] = [];
+          for (let i = 0; i + 1 < hex.length; i += 2) {
+            bytes.push(parseInt(hex.slice(i, i + 2), 16));
+          }
+          return bytes;
+        });
+
+      const verifyReplies = req.verify_replies !== false;
+      const total = Math.max(1, rawFrames.length);
+      const chunks = Math.min(8, total);
+
+      for (let c = 1; c <= chunks; c++) {
+        this.schedule(c * 40, () => {
+          if (this.abortRequested) return;
+          const done = Math.min(total, Math.round((total * c) / chunks));
+          emitLine(JSON.stringify({ event: 'progress', done, total }));
+          if (c < chunks) return;
+
+          let okCnt = 0;
+          let excCnt = 0;
+          let timeoutCnt = 0;
+          const outcomes: string[] = [];
+
+          rawFrames.forEach((f, idx) => {
+            if (!verifyReplies) return;
+            const validCrc = f.length >= 4 && verifyModbusCrc16(f);
+            const targetSid = req.slave || 1;
+            const sid = f[0] ?? 0;
+
+            if (!validCrc || sid === 0 || sid !== targetSid) {
+              timeoutCnt++;
+              outcomes.push('T');
+              return;
+            }
+
+            const fc = f[1] ?? 0;
+            const unsupportedFc = fc > 0x10 || fc === 0x07 || fc === 0x0b || fc === 0x0c;
+            const badFc05 = fc === 0x05 && f.length >= 6 && !((f[4] === 0xff && f[5] === 0x00) || (f[4] === 0x00 && f[5] === 0x00));
+            const oversizedOrBadCount =
+              f.length > 256 ||
+              (fc === 0x10 && f.length >= 7 && f[6] !== ((f[4] << 8) | f[5]) * 2);
+            const qty = f.length >= 6 ? (f[4] << 8) | f[5] : 0;
+            const badQty = (fc === 0x03 || fc === 0x04) && (qty === 0 || qty > 125 || f.length !== 8);
+
+            if (!hardened && (fc === 0x08 || badFc05)) {
+              okCnt++;
+              outcomes.push('O');
+              const respPdu = [sid, fc, 0x00, 0x00];
+              const [lo, hi] = computeModbusCrc16(respPdu);
+              const rxHex = [...respPdu, lo, hi]
+                .map((b) => b.toString(16).padStart(2, '0').toUpperCase())
+                .join('');
+              emitLine(
+                JSON.stringify({
+                  event: 'sample',
+                  idx,
+                  status: 'ok',
+                  turnaround_us: 450,
+                  frame_us: 950,
+                  rx_len: respPdu.length + 2,
+                  rx_hex: rxHex,
+                })
+              );
+              return;
+            }
+
+            if (unsupportedFc || badFc05 || oversizedOrBadCount || badQty) {
+              excCnt++;
+              const code = unsupportedFc ? 0x01 : badQty || badFc05 || oversizedOrBadCount ? 0x03 : 0x02;
+              outcomes.push(`E${code.toString(16).padStart(2, '0').toUpperCase()}`);
+              return;
+            }
+
+            excCnt++;
+            outcomes.push('E02');
+          });
+
+          emitLine(
+            JSON.stringify({
+              event: 'result',
+              mode: 'batch_replay',
+              ok: true,
+              aborted: false,
+              verify_replies: verifyReplies,
+              frames_sent: rawFrames.length,
+              elapsed_ms: rawFrames.length * (verifyReplies ? 12 : 2),
+              ok_count: okCnt,
+              exception_count: excCnt,
+              timeout_count: timeoutCnt,
+              crc_error_count: 0,
+              post_health_ok: true,
+              post_latency_us: 445,
+              outcomes: outcomes.join(','),
+            })
+          );
         });
       }
       return;

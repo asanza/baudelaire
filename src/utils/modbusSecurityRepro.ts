@@ -105,7 +105,22 @@ export function getTestReproductionSpec(
           `2. For non-write FCs on odd PRNG bit, append valid CRC-16 (poly 0xA001); otherwise corrupt CRC-16 so verification fails. ` +
           `3. Transmit on wire followed by (t3.5 + 250 us) idle gap. Every 100 frames (or 40 when count < 400), pause t3.5 + 2 ms and send a valid-CRC health probe checkpoint. Perform final post-fuzz health probe.`,
         acceptanceCriteria:
-          'PASS if zero mid-run checkpoints fail and the final post-fuzz health probe succeeds. FAIL if any checkpoint or recovery poll times out or corrupts.',
+          'PASS if zero mid-run checkpoints fail and the final post-fuzz health probe succeeds. FAIL if any checkpoint or recovery poll times out or corrupts (first_fail_from..first_fail_to identifies the suspect seed window).',
+      };
+
+    case 'bfi-grammar-batches':
+      return {
+        objective:
+          'Combine host-side map-aware grammar test generation with hardware-timed BFI-1 RS-485 execution so malformed, skewed, and out-of-bounds PDUs run at wire timing while attributing any unexpected reply or lockup to the exact offending frame (CR 3.5 / CR 7.7).',
+        preconditions:
+          `Active device register map loaded in Baudelaire for Slave ${report.slaveId} (${sidHex}); BFI-1 static batch arena supports up to 64 frames / 8 KB per batch over batch_replay.`,
+        procedure:
+          '1. Generate deterministic host vectors covering CRC-16 corruption classes, out-of-bounds/wrap-around reads (max+1, 0xFFFF, 0xFFFE+4, qty 0/126/2001), truncated 1-4 B ADUs, illegal FC05 operands, FC0F/FC10 +/-byteCount skews, 259 B oversized ADUs, FC08/FC2B/FC14-17 sub-parsers, rogue/broadcast IDs, and unmapped FC 0x07..0x7F probes.\n' +
+          '2. Pack vectors into <=64-frame batches (semicolon-delimited hex) and stream each batch to BFI-1 via cmd="run", mode="batch_replay", verify_replies=true.\n' +
+          '3. BFI-1 executes every frame at DWT hardware cadence with t3.5 guard idle, records per-frame outcomes (O=normal, E##=exception, T=silent timeout, C=CRC/framing error) plus RX hex previews, and runs a post-batch valid health poll.\n' +
+          '4. Baudelaire maps any unexpected normal reply or non-silent vector directly back to the exact offending TX hex bytes.',
+        acceptanceCriteria:
+          'PASS if zero invalid/oob/malformed vectors return unexpected normal replies, corrupted-CRC/rogue-ID/broadcast vectors remain silent, and every post-batch health probe passes. FAIL if any specific grammar vector is mis-accepted or stalls the DUT.',
       };
 
     // -----------------------------------------------------------------------

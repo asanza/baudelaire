@@ -10,7 +10,7 @@
 
 #define BFI_MAX_FRAME_BYTES 264
 #define BFI_MAX_GAP_LIST    16
-#define BFI_MAX_JSON_LINE   1536
+#define BFI_MAX_JSON_LINE   6144
 
 typedef enum {
 	BFI_PARITY_NONE = 0,
@@ -27,6 +27,7 @@ typedef enum {
 	BFI_MODE_LINE_SATURATION,
 	BFI_MODE_FUZZ_SWEEP,
 	BFI_MODE_BUS_SHORT,
+	BFI_MODE_BATCH_REPLAY,
 } bfi_mode_t;
 
 typedef struct {
@@ -56,6 +57,7 @@ typedef struct {
 	uint32_t timeout_ms;
 	uint32_t cycles;
 	uint32_t seed;
+	bool verify_replies;
 } bfi_run_params_t;
 
 #endif /* BFI_TYPES_H_ */

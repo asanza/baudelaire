@@ -1427,7 +1427,7 @@ export default function App() {
     setAuditReport(null);
     setAuditProgress({
       completed: 0,
-      total: bfiInfo ? 7 : 15,
+      total: bfiInfo ? 8 : 15,
       currentName: bfiInfo
         ? `Initializing BFI-1 hardware audit on ${bfiInfo.board}...`
         : 'Initializing active probes...',

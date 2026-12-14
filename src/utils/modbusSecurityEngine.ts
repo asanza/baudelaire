@@ -14,6 +14,7 @@ import {
   bfiRunStressTest,
   buildBfiModbusReadHex,
   computeModbusTimingBounds,
+  packBfiBatchHex,
 } from './bfiClient';
 import {
   buildModbusReadRequest,
@@ -1569,6 +1570,239 @@ export async function runIec62443Sl1Audit(options: {
   };
 }
 
+export interface BfiGrammarProbe {
+  label: string;
+  frame: number[];
+  expectNoNormalReply: boolean;
+  expectSilent?: boolean;
+}
+
+/**
+ * Generates map-aware, valid/corrupt Modbus RTU grammar vectors on the host for
+ * high-speed streamed batch replay on BlackPill BFI-1.
+ */
+export function buildBfiGrammarVectors(
+  map: ModbusRegisterMap,
+  overrideSlaveId?: number,
+  targetCount = 192
+): BfiGrammarProbe[] {
+  const sid = overrideSlaveId ?? (map.slaveId || 1);
+  const healthEntry = map.entries[0];
+  const baseAddr = healthEntry?.address ?? 0x0000;
+  const maxAddr = Math.min(
+    0xfffe,
+    Math.max(0, ...map.entries.map((e) => e.address + Math.max(1, e.count)))
+  );
+  const coilEntry = map.entries.find((e) => e.table === 'coil');
+  const targetCoilAddr = coilEntry?.address ?? 0x0000;
+  const vectors: BfiGrammarProbe[] = [];
+
+  // 1. CRC corruption integrity vectors
+  const baseRead = buildModbusReadRequest(sid, healthEntry?.table || 'holding', baseAddr, 1);
+  vectors.push(
+    {
+      label: 'CRC_HI_FLIP',
+      frame: baseRead.map((b, i) => (i === baseRead.length - 1 ? b ^ 0xff : b)),
+      expectNoNormalReply: true,
+      expectSilent: true,
+    },
+    {
+      label: 'CRC_LO_FLIP',
+      frame: baseRead.map((b, i) => (i === baseRead.length - 2 ? b ^ 0xff : b)),
+      expectNoNormalReply: true,
+      expectSilent: true,
+    },
+    {
+      label: 'CRC_SWAPPED',
+      frame: [
+        ...baseRead.slice(0, -2),
+        baseRead[baseRead.length - 1],
+        baseRead[baseRead.length - 2],
+      ],
+      expectNoNormalReply: true,
+      expectSilent: true,
+    },
+    {
+      label: 'PAYLOAD_BITFLIP',
+      frame: baseRead.map((b, i) => (i === 3 ? b ^ 0x01 : b)),
+      expectNoNormalReply: true,
+      expectSilent: true,
+    },
+    {
+      label: 'CRC_0000',
+      frame: [...baseRead.slice(0, -2), 0x00, 0x00],
+      expectNoNormalReply: true,
+      expectSilent: true,
+    },
+    {
+      label: 'CRC_FFFF',
+      frame: [...baseRead.slice(0, -2), 0xff, 0xff],
+      expectNoNormalReply: true,
+      expectSilent: true,
+    }
+  );
+
+  // 2. Boundary & wrap-around read probes
+  const oobNear = Math.min(0xffff, maxAddr + 1);
+  const oobFar = Math.min(0xffff, maxAddr + 120);
+  const boundaryReqs: Array<[string, number[]]> = [
+    ['OOB_HOLDING_NEAR', buildModbusReadRequest(sid, 'holding', oobNear, 1)],
+    ['OOB_HOLDING_FAR', buildModbusReadRequest(sid, 'holding', oobFar, 1)],
+    ['OOB_HOLDING_7FFF', buildModbusReadRequest(sid, 'holding', 0x7fff, 1)],
+    ['OOB_HOLDING_FFFF', buildModbusReadRequest(sid, 'holding', 0xffff, 1)],
+    ['HOLDING_QTY_ZERO', buildModbusReadRequest(sid, 'holding', baseAddr, 0)],
+    ['HOLDING_QTY_126', buildModbusReadRequest(sid, 'holding', baseAddr, 126)],
+    ['HOLDING_QTY_FFFF', buildModbusReadRequest(sid, 'holding', baseAddr, 0xffff)],
+    ['WRAP_FFFE_QTY4', buildModbusReadRequest(sid, 'holding', 0xfffe, 4)],
+    ['COIL_QTY_2001', buildModbusReadRequest(sid, 'coil', targetCoilAddr, 2001)],
+    ['INPUT_OOB_FFFF', buildModbusReadRequest(sid, 'input', 0xffff, 1)],
+  ];
+  for (const [label, frame] of boundaryReqs) {
+    vectors.push({ label, frame, expectNoNormalReply: true });
+  }
+
+  // 3. Truncated runts + illegal FC05 operands + mismatched byteCounts + oversized 259B ADU
+  vectors.push(
+    { label: 'TRUNC_1B', frame: [sid], expectNoNormalReply: true, expectSilent: true },
+    { label: 'TRUNC_2B', frame: [sid, 0x03], expectNoNormalReply: true, expectSilent: true },
+    { label: 'TRUNC_3B', frame: [sid, 0x03, 0x00], expectNoNormalReply: true, expectSilent: true },
+    { label: 'TRUNC_4B', frame: [sid, 0x03, 0x00, 0x00], expectNoNormalReply: true, expectSilent: true },
+    {
+      label: 'FC05_BAD_0001',
+      frame: makeCrcFrame([sid, 0x05, (targetCoilAddr >> 8) & 0xff, targetCoilAddr & 0xff, 0x00, 0x01]),
+      expectNoNormalReply: true,
+    },
+    {
+      label: 'FC05_BAD_1234',
+      frame: makeCrcFrame([sid, 0x05, (targetCoilAddr >> 8) & 0xff, targetCoilAddr & 0xff, 0x12, 0x34]),
+      expectNoNormalReply: true,
+    },
+    {
+      label: 'FC05_BAD_FF01',
+      frame: makeCrcFrame([sid, 0x05, (targetCoilAddr >> 8) & 0xff, targetCoilAddr & 0xff, 0xff, 0x01]),
+      expectNoNormalReply: true,
+    },
+    {
+      label: 'FC05_BAD_FFFF',
+      frame: makeCrcFrame([sid, 0x05, (targetCoilAddr >> 8) & 0xff, targetCoilAddr & 0xff, 0xff, 0xff]),
+      expectNoNormalReply: true,
+    },
+    {
+      label: 'FC10_MISMATCH_HIGH',
+      frame: makeCrcFrame([sid, 0x10, 0x00, 0x00, 0x00, 0x01, 0x04, 0x00, 0x01]),
+      expectNoNormalReply: true,
+    },
+    {
+      label: 'FC10_MISMATCH_ZERO',
+      frame: makeCrcFrame([sid, 0x10, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01]),
+      expectNoNormalReply: true,
+    },
+    {
+      label: 'FC0F_MISMATCH',
+      frame: makeCrcFrame([sid, 0x0f, 0x00, 0x20, 0x00, 0x08, 0x02, 0x00]),
+      expectNoNormalReply: true,
+    },
+    {
+      label: 'OVERSIZED_259B_FC10',
+      frame: makeCrcFrame([sid, 0x10, 0x00, 0x00, 0x00, 125, 250, ...new Array<number>(250).fill(0x00)]),
+      expectNoNormalReply: true,
+    }
+  );
+
+  // 4. Valid-CRC deep grammar probes (FC08, FC2B/MEI, FC14..FC17, ±length skews)
+  for (let sub = 0x00; sub <= 0x14; sub++) {
+    vectors.push({
+      label: `FC08_SUB_${sub.toString(16).padStart(2, '0').toUpperCase()}`,
+      frame: makeCrcFrame([sid, 0x08, 0x00, sub, 0xa5, 0x5a]),
+      expectNoNormalReply: false,
+    });
+  }
+  for (const devCode of [0x01, 0x02, 0x03, 0x04, 0xff]) {
+    vectors.push({
+      label: `FC2B_DEVID_${devCode}`,
+      frame: makeCrcFrame([sid, 0x2b, 0x0e, devCode, 0x00]),
+      expectNoNormalReply: false,
+    });
+  }
+  vectors.push(
+    { label: 'FC2B_TRUNCATED_MEI', frame: makeCrcFrame([sid, 0x2b, 0x0e]), expectNoNormalReply: true },
+    { label: 'FC2B_BOGUS_MEI_FF', frame: makeCrcFrame([sid, 0x2b, 0xff, 0x01, 0x00]), expectNoNormalReply: true },
+    { label: 'FC14_SHORT', frame: makeCrcFrame([sid, 0x14, 0x07, 0x06, 0x00]), expectNoNormalReply: true },
+    { label: 'FC14_LEN_MISMATCH', frame: makeCrcFrame([sid, 0x14, 0x10, 0x06, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01]), expectNoNormalReply: true },
+    { label: 'FC15_LEN_MISMATCH', frame: makeCrcFrame([sid, 0x15, 0x12, 0x06, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01]), expectNoNormalReply: true },
+    { label: 'FC16_MASK_OOB', frame: makeCrcFrame([sid, 0x16, 0xff, 0xff, 0x00, 0xff, 0x00, 0x00]), expectNoNormalReply: true },
+    { label: 'FC17_RW_COUNT_MISMATCH', frame: makeCrcFrame([sid, 0x17, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x02, 0x00, 0x01]), expectNoNormalReply: true },
+    { label: 'FC17_RW_ZERO_COUNT', frame: makeCrcFrame([sid, 0x17, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]), expectNoNormalReply: true }
+  );
+
+  for (const delta of [-2, -1, 1, 2, 7, 16]) {
+    const wordsLen = Math.max(0, 2 + delta);
+    vectors.push({
+      label: `FC10_SKEW_${delta >= 0 ? `+${delta}` : delta}`,
+      frame: makeCrcFrame([sid, 0x10, 0x00, 0x10, 0x00, 0x01, 0x02, ...new Array<number>(wordsLen).fill(0x00)]),
+      expectNoNormalReply: true,
+    });
+    const coilBytes = Math.max(0, 1 + Math.abs(delta));
+    vectors.push({
+      label: `FC0F_SKEW_${delta >= 0 ? `+${delta}` : delta}`,
+      frame: makeCrcFrame([sid, 0x0f, 0x00, 0x20, 0x00, 0x08, 0x01, ...new Array<number>(coilBytes).fill(0x00)]),
+      expectNoNormalReply: true,
+    });
+  }
+
+  // 5. Slave isolation & read-only broadcast silence checks
+  const rogueIds = [(sid % 247) + 1, ((sid + 1) % 247) + 1];
+  for (const rid of rogueIds) {
+    vectors.push({
+      label: `ROGUE_SLAVE_${rid}`,
+      frame: buildModbusReadRequest(rid, healthEntry?.table || 'holding', baseAddr, 1),
+      expectNoNormalReply: true,
+      expectSilent: true,
+    });
+  }
+  vectors.push({
+    label: 'BCAST_ID0_READ',
+    frame: makeCrcFrame([0x00, 0x03, 0x00, 0x00, 0x00, 0x01]),
+    expectNoNormalReply: true,
+    expectSilent: true,
+  });
+
+  // 6. Unmapped Function Code sweep & map-entry grammar skews up to targetCount
+  const skipFcs = new Set([0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x08, 0x0f, 0x10, 0x2b]);
+  for (let fc = 0x07; fc <= 0x7f && vectors.length < targetCount; fc++) {
+    if (skipFcs.has(fc)) continue;
+    vectors.push({
+      label: `UNSUPPORTED_FC_${fc.toString(16).padStart(2, '0').toUpperCase()}`,
+      frame: makeCrcFrame([sid, fc, 0x00, 0x00, 0x00, 0x01]),
+      expectNoNormalReply: true,
+    });
+  }
+
+  // Fill any remaining capacity (especially in Deep preset) with map-entry malformed read lengths
+  let entryIdx = 0;
+  while (vectors.length < targetCount) {
+    const entry = map.entries[entryIdx % Math.max(1, map.entries.length)];
+    const addr = entry?.address ?? baseAddr;
+    const extraPad = (entryIdx % 5) + 1;
+    vectors.push({
+      label: `MAP_LEN_PAD_0x${addr.toString(16).toUpperCase().padStart(4, '0')}_+${extraPad}`,
+      frame: makeCrcFrame([
+        sid,
+        0x03,
+        (addr >> 8) & 0xff,
+        addr & 0xff,
+        0x00,
+        0x01,
+        ...new Array<number>(extraPad).fill(0x55),
+      ]),
+      expectNoNormalReply: true,
+    });
+    entryIdx++;
+  }
+
+  return vectors.slice(0, targetCount);
+}
+
 /**
  * Executes IEC 62443-4-2 SL-1 physical & data-link verification directly on a connected
  * STM32F411 BlackPill (`BFI-1`) hardware probe using sub-microsecond hardware timers.
@@ -1611,7 +1845,7 @@ export async function runBfiHardwareAudit(options: {
   );
 
   const startedAt = Date.now();
-  const totalSteps = 7;
+  const totalSteps = 8;
   let totalFramesSent = 0;
   const results: SecurityTestCaseResult[] = [];
 
@@ -1909,6 +2143,10 @@ export async function runBfiHardwareAudit(options: {
     const ckptCount = Math.floor(Math.max(0, executed - 1) / ckptStride) + 1;
     totalFramesSent += executed + ckptCount;
     const passed = res.ok && res.post_health_ok && (res.checkpoint_fails ?? 0) === 0;
+    const hasFailWindow = !passed && res.first_fail_to !== undefined && (res.first_fail_to >= (res.first_fail_from ?? 0));
+    const failWindowNote = hasFailWindow
+      ? `First failing window: frames #${res.first_fail_from ?? 0}–#${res.first_fail_to ?? 0} (seed 0x5EED42A1)`
+      : '';
     results.push({
       id: 'bfi-fuzz-sweep',
       crId: 'CR 3.5 / CR 7.2',
@@ -1921,16 +2159,133 @@ export async function runBfiHardwareAudit(options: {
       framesSent: executed + ckptCount,
       probeTarget: `Slave ${sid} · ${executed.toLocaleString()} mutated frames (4–264 B)`,
       txHex: `Seed 0x5EED42A1 · ${executed.toLocaleString()}x mutated ADUs (4..264B)`,
-      rxHex: `Checkpoint fails: ${res.checkpoint_fails ?? 0} (${ckptCount} probes) · Post: ${res.post_health_ok ? 'OK' : 'FAIL'}`,
+      rxHex: `Checkpoint fails: ${res.checkpoint_fails ?? 0} (${ckptCount} probes)${failWindowNote ? ` · ${failWindowNote}` : ''} · Post: ${res.post_health_ok ? 'OK' : 'FAIL'}`,
       finding: passed
         ? `DUT withstood all ${executed.toLocaleString()} SRAM-generated protocol mutations with zero checkpoint failures.`
-        : `DUT failed ${res.checkpoint_fails ?? 0} checkpoint(s) or post-fuzz recovery poll.`,
+        : `DUT failed ${res.checkpoint_fails ?? 0} checkpoint(s) or post-fuzz recovery poll.${failWindowNote ? ` ${failWindowNote}.` : ''}`,
       remediation: passed ? 'No action required.' : 'Validate frame lengths and bounds before dispatching Modbus PDU handlers.',
     });
   }
 
-  // 7. Cleartext Confidentiality Notice
-  emit(7, 'CR 4.1 · Cleartext Transport Assessment');
+  // 7. Streamed Baudelaire Grammar & Boundary Batches via BFI-1
+  const grammarVectors = buildBfiGrammarVectors(map, sid, preset.grammarBatchFrames);
+  const packedBatches = packBfiBatchHex(grammarVectors.map((v) => v.frame));
+  emit(7, `BFI-1 · Streamed Grammar Batches (${grammarVectors.length} Probes in ${packedBatches.length} Batches)`);
+  if (!signal?.aborted) {
+    const t0 = Date.now();
+    const startFrames = totalFramesSent;
+    let totalExec = 0;
+    let totalOk = 0;
+    let totalExc = 0;
+    let totalTimeout = 0;
+    let totalCrcErr = 0;
+    let postHealthAllOk = true;
+    const violations: Array<{ label: string; outcome: string; txHex: string; rxHex?: string }> = [];
+
+    let vectorOffset = 0;
+    for (let bIdx = 0; bIdx < packedBatches.length; bIdx++) {
+      if (signal?.aborted) break;
+      const batch = packedBatches[bIdx];
+      const rxSamples = new Map<number, string>();
+
+      const res = await bfiRunStressTest(
+        transport,
+        {
+          mode: 'batch_replay',
+          baud,
+          parity,
+          stop_bits: stopBits,
+          slave: sid,
+          req_hex: reqHex,
+          health_hex: reqHex,
+          frames_hex: batch.framesHex,
+          verify_replies: true,
+          timeout_ms: Math.min(80, Math.max(40, map.responseTimeoutMs ? Math.round(map.responseTimeoutMs * 0.35) : 50)),
+        },
+        {
+          onRawLine,
+          onSample: (s) => {
+            if (s.rx_hex) rxSamples.set(s.idx, s.rx_hex);
+          },
+          onProgress: (p) =>
+            emit(
+              7,
+              `BFI-1 · Grammar Batch ${bIdx + 1}/${packedBatches.length} (${totalExec + p.done}/${grammarVectors.length} probes)`,
+              p.done
+            ),
+        },
+        signal
+      );
+
+      totalExec += res.frames_sent ?? batch.frames.length;
+      totalFramesSent += (res.frames_sent ?? batch.frames.length) + 1;
+      totalOk += res.ok_count ?? 0;
+      totalExc += res.exception_count ?? 0;
+      totalTimeout += res.timeout_count ?? 0;
+      totalCrcErr += res.crc_error_count ?? 0;
+      if (!res.post_health_ok) postHealthAllOk = false;
+
+      const outcomeTokens = (res.outcomes || '').split(',').filter(Boolean);
+      for (let i = 0; i < batch.frames.length; i++) {
+        const probe = grammarVectors[vectorOffset + i];
+        const tok = outcomeTokens[i] ?? 'T';
+        if (!probe) continue;
+        const txFormatted = formatHexBytes(probe.frame);
+        const rxSampleHex = rxSamples.get(i);
+        if (probe.expectSilent && tok !== 'T') {
+          violations.push({
+            label: probe.label,
+            outcome: tok,
+            txHex: txFormatted,
+            rxHex: rxSampleHex ? rxSampleHex.replace(/(..)(?=.)/g, '$1 ') : tok,
+          });
+        } else if (probe.expectNoNormalReply && tok === 'O') {
+          violations.push({
+            label: probe.label,
+            outcome: 'OK_REPLY',
+            txHex: txFormatted,
+            rxHex: rxSampleHex ? rxSampleHex.replace(/(..)(?=.)/g, '$1 ') : 'Normal reply',
+          });
+        }
+      }
+      vectorOffset += batch.frames.length;
+    }
+
+    const passed = violations.length === 0 && postHealthAllOk;
+    const firstViolation = violations[0];
+    results.push({
+      id: 'bfi-grammar-batches',
+      crId: 'CR 3.5 / CR 7.7',
+      frTitle: 'FR 3 & FR 7 · Map-Aware Grammar Verification',
+      name: `Streamed Grammar & Boundary Batches (${totalExec} Probes / ${packedBatches.length} Batches)`,
+      description:
+        'Baudelaire generates targeted CRC, out-of-bounds, length-skew, FC08/FC2B/FC14–17, and unmapped-FC frames from the device map and streams batches to BFI-1 for wire-rate execution and per-frame reply attribution.',
+      status: passed ? 'PASS' : 'FAIL',
+      durationMs: Date.now() - t0,
+      framesSent: totalFramesSent - startFrames,
+      probeTarget: `Slave ${sid} · ${totalExec} grammar probes (${packedBatches.length} streamed batches)`,
+      txHex: firstViolation
+        ? `Culprit [${firstViolation.label}]: ${firstViolation.txHex}`
+        : `${packedBatches.length} batches · CRC/OOB/FC08/FC2B/FC14-17/FC07-7F/Skew`,
+      rxHex: firstViolation
+        ? `Culprit RX (${firstViolation.outcome}): ${firstViolation.rxHex ?? 'Reply received'} · Post: ${postHealthAllOk ? 'OK' : 'FAIL'}`
+        : `${totalExc} Exceptions · ${totalTimeout} Silent Drops · ${totalOk} Diag OK · ${totalCrcErr} CRC Err · Post: ${postHealthAllOk ? 'OK' : 'FAIL'}`,
+      finding: passed
+        ? `All ${totalExec} streamed grammar & boundary probes were cleanly rejected or safely processed across ${packedBatches.length} hardware-timed batches with exact per-frame verification.`
+        : violations.length > 0
+          ? `${violations.length} grammar violation(s) pinpointed (first: ${violations
+              .slice(0, 4)
+              .map((v) => `${v.label} -> ${v.outcome}`)
+              .join(', ')}).`
+          : 'Target failed post-batch health verification after streamed grammar replay.',
+      remediation: passed
+        ? 'No action required.'
+        : 'Fix input length, function-code whitelisting, operand validation, and address bounds checks for the flagged offending TX vector(s).',
+    });
+  }
+
+  // 8. Cleartext Confidentiality Notice
+  emit(8, 'CR 4.1 · Cleartext Transport Assessment');
   if (!signal?.aborted) {
     results.push({
       id: 'bfi-cr-4-1',

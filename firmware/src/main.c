@@ -40,7 +40,7 @@ int main(void)
 		return -1;
 	}
 
-	char line_buf[BFI_MAX_JSON_LINE];
+	static char line_buf[BFI_MAX_JSON_LINE];
 	bool led_state = false;
 
 	while (true) {

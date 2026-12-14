@@ -149,6 +149,66 @@ static void build_default_fc03(uint8_t slave, uint8_t *out, uint16_t *out_len)
 	*out_len = 8U;
 }
 
+static bool json_get_bool(const char *json, const char *key, bool default_val)
+{
+	const char *v = find_json_key(json, key);
+	if (v == NULL) {
+		return default_val;
+	}
+	if (strncmp(v, "true", 4) == 0 || *v == '1') {
+		return true;
+	}
+	if (strncmp(v, "false", 5) == 0 || *v == '0') {
+		return false;
+	}
+	return default_val;
+}
+
+static void parse_frames_hex_into_batch(const char *json, const char *key)
+{
+	rs485_batch_clear();
+	const char *v = find_json_key(json, key);
+	if (v == NULL || *v != '"') {
+		return;
+	}
+	v++;
+
+	uint8_t frame_buf[BFI_MAX_FRAME_BYTES];
+	uint16_t flen = 0U;
+
+	while (*v != '\0' && *v != '"') {
+		if (*v == ';' || *v == ',' || *v == '|') {
+			if (flen > 0U) {
+				if (rs485_batch_add_frame(frame_buf, flen) != 0) {
+					break;
+				}
+				flen = 0U;
+			}
+			v++;
+			continue;
+		}
+		while (*v == ' ' || *v == ':' || *v == '-') {
+			v++;
+		}
+		if (*v == '\0' || *v == '"' || *v == ';' || *v == ',' || *v == '|') {
+			continue;
+		}
+		int hi = hex_nibble(v[0]);
+		int lo = (v[1] != '\0') ? hex_nibble(v[1]) : -1;
+		if (hi < 0 || lo < 0) {
+			break;
+		}
+		if (flen < BFI_MAX_FRAME_BYTES) {
+			frame_buf[flen++] = (uint8_t)((hi << 4) | lo);
+		}
+		v += 2;
+	}
+
+	if (flen > 0U) {
+		(void)rs485_batch_add_frame(frame_buf, flen);
+	}
+}
+
 static bfi_mode_t parse_mode(const char *mode_str)
 {
 	if (strcmp(mode_str, "timing_profile") == 0) {
@@ -172,6 +232,9 @@ static bfi_mode_t parse_mode(const char *mode_str)
 	if (strcmp(mode_str, "bus_short") == 0) {
 		return BFI_MODE_BUS_SHORT;
 	}
+	if (strcmp(mode_str, "batch_replay") == 0) {
+		return BFI_MODE_BATCH_REPLAY;
+	}
 	return BFI_MODE_NONE;
 }
 
@@ -191,7 +254,7 @@ static void send_hello_response(void)
 	usb_cdc_sendf(
 		"{\"bfi\":\"%s\",\"ok\":true,\"board\":\"%s\",\"fw\":\"%s\",\"mcu\":\"STM32F411CEU6\","
 		"\"uid\":\"%s\",\"features\":[\"timing_profile\",\"1.5t_gap\",\"collide_us\","
-		"\"uart_bit_faults\",\"line_saturation\",\"fuzz_sweep\",\"bus_short\",\"pin_check\"]}",
+		"\"uart_bit_faults\",\"line_saturation\",\"fuzz_sweep\",\"bus_short\",\"batch_replay\",\"pin_check\"]}",
 		BFI_PROTO_VERSION, BFI_BOARD_NAME, BFI_FW_VERSION, uid_hex);
 }
 
@@ -296,6 +359,11 @@ void bfi_protocol_handle_line(const char *line)
 
 		params.gap_count = json_get_u32_array(line, "gap_us_list",
 						      params.gap_us_list, BFI_MAX_GAP_LIST);
+		params.verify_replies = json_get_bool(line, "verify_replies", true);
+
+		if (params.mode == BFI_MODE_BATCH_REPLAY) {
+			parse_frames_hex_into_batch(line, "frames_hex");
+		}
 
 		bfi_clear_abort();
 		rs485_run_command(&params);

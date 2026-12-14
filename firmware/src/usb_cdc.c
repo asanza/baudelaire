@@ -12,7 +12,7 @@
 #include <zephyr/sys/ring_buffer.h>
 #include <zephyr/usb/usbd.h>
 
-#define CDC_RX_RING_SIZE 4096
+#define CDC_RX_RING_SIZE 8192
 #define CDC_TX_RING_SIZE 8192
 
 RING_BUF_DECLARE(cdc_rx_ring, CDC_RX_RING_SIZE);
@@ -241,7 +241,7 @@ void usb_cdc_send_line(const char *line)
 
 void usb_cdc_sendf(const char *fmt, ...)
 {
-	char buf[BFI_MAX_JSON_LINE];
+	char buf[1536];
 	va_list ap;
 
 	va_start(ap, fmt);

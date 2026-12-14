@@ -5,7 +5,8 @@ export type BfiModeId =
   | 'uart_bit_faults'
   | 'line_saturation'
   | 'fuzz_sweep'
-  | 'bus_short';
+  | 'bus_short'
+  | 'batch_replay';
 
 export type BfiAuditIntensity = 'quick' | 'standard' | 'deep';
 
@@ -34,6 +35,7 @@ export interface BfiSampleEvent {
   turnaround_us: number;
   frame_us: number;
   rx_len: number;
+  rx_hex?: string;
 }
 
 export interface BfiProgressEvent {
@@ -91,12 +93,16 @@ export interface BfiRunResult {
   break_us?: number;
   vectors?: BfiFaultVectorResult[];
 
-  // line_saturation / fuzz_sweep
+  // line_saturation / fuzz_sweep / batch_replay
   frames_sent?: number;
   elapsed_ms?: number;
   inter_frame_us?: number;
   seed?: number;
   checkpoint_fails?: number;
+  first_fail_from?: number;
+  first_fail_to?: number;
+  verify_replies?: boolean;
+  outcomes?: string;
 
   // bus_short
   short_ms?: number;
@@ -123,6 +129,8 @@ export interface BfiRunRequest {
   req_hex: string;
   health_hex?: string;
   collide_hex?: string;
+  frames_hex?: string;
+  verify_replies?: boolean;
   split_at?: number;
   gap_us_list?: number[];
   delay_us?: number;

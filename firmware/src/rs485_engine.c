@@ -327,8 +327,38 @@ static void sort_u32(uint32_t *arr, size_t n)
 #define BFI_MAX_COLLIDE_CYCLES   2000U
 #define BFI_MAX_SATURATION_CYC 100000U
 #define BFI_MAX_FUZZ_CYCLES     50000U
+#define BFI_BATCH_MAX_FRAMES       64U
+#define BFI_BATCH_ARENA_BYTES    8192U
 
 static uint32_t timing_samples[BFI_MAX_TIMING_CYCLES];
+
+static uint8_t batch_arena[BFI_BATCH_ARENA_BYTES];
+static uint16_t batch_off[BFI_BATCH_MAX_FRAMES];
+static uint16_t batch_len[BFI_BATCH_MAX_FRAMES];
+static uint16_t batch_count;
+static uint16_t batch_used;
+
+void rs485_batch_clear(void)
+{
+	batch_count = 0U;
+	batch_used = 0U;
+}
+
+int rs485_batch_add_frame(const uint8_t *bytes, uint16_t len)
+{
+	if (bytes == NULL || len == 0U || len > BFI_MAX_FRAME_BYTES) {
+		return -EINVAL;
+	}
+	if (batch_count >= BFI_BATCH_MAX_FRAMES || (uint32_t)batch_used + len > BFI_BATCH_ARENA_BYTES) {
+		return -ENOMEM;
+	}
+	batch_off[batch_count] = batch_used;
+	batch_len[batch_count] = len;
+	memcpy(&batch_arena[batch_used], bytes, len);
+	batch_used += len;
+	batch_count++;
+	return 0;
+}
 
 /* ---------- Mode 1: Microsecond Timing Profiler ---------- */
 
@@ -799,6 +829,8 @@ static void run_fuzz_sweep(const bfi_run_params_t *p)
 		prog_stride = 1U;
 	}
 	uint32_t checkpoint_fails = 0U;
+	uint32_t first_fail_from = 0U;
+	uint32_t first_fail_to = 0U;
 	uint32_t sent = 0U;
 
 	for (uint32_t i = 0; i < cycles; i++) {
@@ -842,6 +874,10 @@ static void run_fuzz_sweep(const bfi_run_params_t *p)
 		if ((sent % ckpt_stride) == 0U && (i + 1U) < cycles) {
 			delay_us_exact(t35_us + 2000U);
 			if (!quick_health_probe(p, NULL)) {
+				if (checkpoint_fails == 0U) {
+					first_fail_from = sent - ckpt_stride;
+					first_fail_to = sent - 1U;
+				}
 				checkpoint_fails++;
 			}
 		}
@@ -853,14 +889,24 @@ static void run_fuzz_sweep(const bfi_run_params_t *p)
 	delay_us_exact(t35_us + 5000U);
 	uint32_t post_lat = 0U;
 	bool health_ok = quick_health_probe(p, &post_lat);
+	if (!health_ok && checkpoint_fails == 0U && sent > 0U) {
+		uint32_t rem = sent % ckpt_stride;
+		if (rem == 0U) {
+			rem = ckpt_stride;
+		}
+		first_fail_from = (sent >= rem) ? (sent - rem) : 0U;
+		first_fail_to = sent - 1U;
+	}
 
 	usb_cdc_sendf(
 		"{\"event\":\"result\",\"mode\":\"fuzz_sweep\",\"ok\":%s,\"aborted\":%s,"
 		"\"frames_sent\":%u,\"seed\":%u,\"checkpoint_fails\":%u,"
+		"\"first_fail_from\":%u,\"first_fail_to\":%u,"
 		"\"post_health_ok\":%s,\"post_latency_us\":%u}",
 		(health_ok && checkpoint_fails == 0U && !bfi_abort_requested()) ? "true" : "false",
 		bfi_abort_requested() ? "true" : "false",
 		sent, p->seed, checkpoint_fails,
+		first_fail_from, first_fail_to,
 		health_ok ? "true" : "false", post_lat);
 }
 
@@ -907,6 +953,132 @@ static void run_bus_short(const bfi_run_params_t *p)
 		post_ok ? "true" : "false", post_lat);
 }
 
+/* ---------- Mode 8: Host-Streamed Batch Replay (Grammar / Targeted) ---------- */
+
+static void format_rx_hex_preview(const uint8_t *rx, size_t rlen, char *out, size_t out_sz)
+{
+	size_t n = (rlen > 24U) ? 24U : rlen;
+	size_t pos = 0U;
+	for (size_t i = 0U; i < n && (pos + 3U) < out_sz; i++) {
+		pos += (size_t)snprintf(&out[pos], out_sz - pos, "%02X", rx[i]);
+	}
+	out[pos] = '\0';
+}
+
+static void run_batch_replay(const bfi_run_params_t *p)
+{
+	if (batch_count == 0U) {
+		usb_cdc_send_line("{\"event\":\"error\",\"message\":\"Empty frames_hex batch\"}");
+		return;
+	}
+
+	uint32_t t35_us = compute_t35_us(p->baud);
+	uint32_t gap_us = p->verify_replies
+		? (p->inter_frame_us > t35_us ? p->inter_frame_us : (t35_us + 200U))
+		: p->inter_frame_us;
+
+	int64_t start_ms = k_uptime_get();
+	uint32_t sent = 0U;
+	uint32_t ok_cnt = 0U, exc_cnt = 0U, timeout_cnt = 0U, crc_err_cnt = 0U;
+	char outcomes[384];
+	size_t out_pos = 0U;
+	outcomes[0] = '\0';
+
+	if (p->verify_replies) {
+		for (uint16_t i = 0U; i < batch_count; i++) {
+			if (bfi_abort_requested()) {
+				break;
+			}
+			uint8_t rx[BFI_MAX_FRAME_BYTES];
+			uint32_t ta = 0U, fr = 0U, errs = 0U;
+			size_t rlen = rs485_transact(&batch_arena[batch_off[i]], batch_len[i],
+						     rx, sizeof(rx), p->baud, p->timeout_ms,
+						     &ta, &fr, &errs);
+			sent++;
+
+			char tok[8] = "T";
+			if (rlen == 0U) {
+				timeout_cnt++;
+			} else if (!modbus_crc_valid(rx, rlen)) {
+				crc_err_cnt++;
+				snprintf(tok, sizeof(tok), "C");
+				char rx_hex[52];
+				format_rx_hex_preview(rx, rlen, rx_hex, sizeof(rx_hex));
+				usb_cdc_sendf(
+					"{\"event\":\"sample\",\"idx\":%u,\"status\":\"crc_error\",\"turnaround_us\":%u,\"frame_us\":%u,\"rx_len\":%u,\"rx_hex\":\"%s\"}",
+					(unsigned int)i, ta, fr, (unsigned int)rlen, rx_hex);
+			} else if (rlen >= 5U && (rx[1] & 0x80U)) {
+				exc_cnt++;
+				snprintf(tok, sizeof(tok), "E%02X", rx[2]);
+			} else {
+				ok_cnt++;
+				snprintf(tok, sizeof(tok), "O");
+				char rx_hex[52];
+				format_rx_hex_preview(rx, rlen, rx_hex, sizeof(rx_hex));
+				usb_cdc_sendf(
+					"{\"event\":\"sample\",\"idx\":%u,\"status\":\"ok\",\"turnaround_us\":%u,\"frame_us\":%u,\"rx_len\":%u,\"rx_hex\":\"%s\"}",
+					(unsigned int)i, ta, fr, (unsigned int)rlen, rx_hex);
+			}
+
+			if (out_pos + 6U < sizeof(outcomes)) {
+				out_pos += (size_t)snprintf(
+					&outcomes[out_pos], sizeof(outcomes) - out_pos,
+					"%s%s", (i > 0U) ? "," : "", tok);
+			}
+
+			if (((i + 1U) % 4U) == 0U || (i + 1U) == batch_count) {
+				usb_cdc_sendf("{\"event\":\"progress\",\"done\":%u,\"total\":%u}",
+					      (unsigned int)(i + 1U), (unsigned int)batch_count);
+			}
+			delay_us_exact(gap_us);
+		}
+	} else {
+		if (gap_us == 0U) {
+			de_assert_tx();
+			delay_us_exact(20U);
+		}
+		for (uint16_t i = 0U; i < batch_count; i++) {
+			if (bfi_abort_requested()) {
+				break;
+			}
+			if (gap_us > 0U) {
+				de_assert_tx();
+				delay_us_exact(15U);
+			}
+			usart2_tx_raw_blocking(&batch_arena[batch_off[i]], batch_len[i]);
+			sent++;
+			if (gap_us > 0U) {
+				de_release_rx();
+				delay_us_exact(gap_us);
+			}
+			if (((i + 1U) % 8U) == 0U || (i + 1U) == batch_count) {
+				usb_cdc_sendf("{\"event\":\"progress\",\"done\":%u,\"total\":%u}",
+					      (unsigned int)(i + 1U), (unsigned int)batch_count);
+			}
+		}
+		if (gap_us == 0U) {
+			de_release_rx();
+		}
+	}
+
+	uint32_t elapsed_ms = (uint32_t)(k_uptime_get() - start_ms);
+	delay_us_exact(t35_us + 4000U);
+	uint32_t post_lat = 0U;
+	bool health_ok = quick_health_probe(p, &post_lat);
+
+	usb_cdc_sendf(
+		"{\"event\":\"result\",\"mode\":\"batch_replay\",\"ok\":%s,\"aborted\":%s,"
+		"\"verify_replies\":%s,\"frames_sent\":%u,\"elapsed_ms\":%u,"
+		"\"ok_count\":%u,\"exception_count\":%u,\"timeout_count\":%u,\"crc_error_count\":%u,"
+		"\"post_health_ok\":%s,\"post_latency_us\":%u,\"outcomes\":\"%s\"}",
+		(health_ok && !bfi_abort_requested()) ? "true" : "false",
+		bfi_abort_requested() ? "true" : "false",
+		p->verify_replies ? "true" : "false",
+		sent, elapsed_ms,
+		ok_cnt, exc_cnt, timeout_cnt, crc_err_cnt,
+		health_ok ? "true" : "false", post_lat, outcomes);
+}
+
 /* ---------- Dispatcher ---------- */
 
 void rs485_run_command(const bfi_run_params_t *params)
@@ -942,6 +1114,9 @@ void rs485_run_command(const bfi_run_params_t *params)
 		break;
 	case BFI_MODE_BUS_SHORT:
 		run_bus_short(params);
+		break;
+	case BFI_MODE_BATCH_REPLAY:
+		run_batch_replay(params);
 		break;
 	default:
 		usb_cdc_send_line("{\"event\":\"error\",\"message\":\"Unsupported BFI mode\"}");
