@@ -118,6 +118,6 @@ Once an audit completes, click **`Download Formal PDF`** to export a paginated A
 
 ## License, Privacy & Microsoft Store Packaging
 
-- **License:** Baudelaire is open-source software licensed under the [MIT License](./LICENSE).
+- **License:** Baudelaire is open-source software licensed under the [Apache License 2.0](./LICENSE).
 - **Privacy Policy:** Baudelaire runs locally on your workstation and communicates only with the serial/USB-UART hardware ports or virtual simulators you explicitly open. It does not collect telemetry, analytics, crash dumps, or user data, and does not transmit data to external servers.
 - **Windows MSIX Packaging:** The GitHub Actions Windows pipeline also produces an `.msix` package via `electron/build-msix.ps1` for Microsoft Store submission. To bind it to your Microsoft Partner Center listing, set `MS_STORE_IDENTITY_NAME`, `MS_STORE_PUBLISHER`, and `MS_STORE_PUBLISHER_DISPLAY_NAME` under **Settings → Secrets and variables → Actions → Variables**.
