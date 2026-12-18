@@ -1,4 +1,5 @@
 import { Moon, Plug, Power, Sun, PanelRightClose, PanelRightOpen } from 'lucide-react';
+import baudelaireLogo from '../assets/baudelaire-logo.png';
 import type { PortDescriptor, SerialPortConfig } from '../types/serial';
 
 interface TopBarProps {
@@ -25,11 +26,22 @@ export function TopBar({
   onConnectToggle,
 }: TopBarProps) {
   return (
-    <header className="h-14 shrink-0 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F141F] px-5 flex items-center justify-between gap-8">
-      {/* Zone 1: Single-line Brand Title */}
-      <div className="flex items-center gap-4 min-w-0">
-        <span className="text-base font-bold tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap shrink-0">
-          Baudelaire
+    <header className="h-14 shrink-0 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F141F] px-5 flex items-center justify-between gap-6">
+      {/* Zone 1: Compact Brand Wordmark + Version */}
+      <div className="flex items-center gap-2.5 min-w-0 shrink-0">
+        <div className="rounded-md overflow-hidden border border-slate-300/80 dark:border-slate-700/80 bg-[#0B121C] shrink-0">
+          <img
+            src={baudelaireLogo}
+            alt="Baudelaire"
+            className="h-9 w-auto block select-none"
+            draggable={false}
+          />
+        </div>
+        <span
+          className="font-mono text-xs font-medium text-slate-600 dark:text-slate-300 tabular-nums whitespace-nowrap shrink-0"
+          title={`Baudelaire v${__APP_VERSION__}`}
+        >
+          v{__APP_VERSION__}
         </span>
       </div>
 
