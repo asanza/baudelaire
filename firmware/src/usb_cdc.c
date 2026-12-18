@@ -12,8 +12,8 @@
 #include <zephyr/sys/ring_buffer.h>
 #include <zephyr/usb/usbd.h>
 
-#define CDC_RX_RING_SIZE 8192
-#define CDC_TX_RING_SIZE 8192
+#define CDC_RX_RING_SIZE 4096
+#define CDC_TX_RING_SIZE 4096
 
 RING_BUF_DECLARE(cdc_rx_ring, CDC_RX_RING_SIZE);
 RING_BUF_DECLARE(cdc_tx_ring, CDC_TX_RING_SIZE);
@@ -23,20 +23,21 @@ static K_SEM_DEFINE(rx_line_sem, 0, 32);
 
 static atomic_t abort_flag = ATOMIC_INIT(0);
 static const struct device *cdc_dev;
+static bfi_line_sink_t ws_line_sink;
 
 /* Lightweight line-peek buffer inside RX ISR to catch "abort" immediately */
 static char isr_peek[96];
 static size_t isr_peek_len;
 
-/* Zephyr Next-Gen USB Device Context (RP2350 Native Full-Speed USB) */
+/* Zephyr Next-Gen USB Composite Device Context (RP2350 Native USB: CDC NCM + CDC ACM) */
 USBD_DEVICE_DEFINE(bfi_usbd,
 		   DEVICE_DT_GET(DT_NODELABEL(zephyr_udc0)),
 		   0x2FE3, 0x0100);
 
 USBD_DESC_LANG_DEFINE(bfi_lang);
 USBD_DESC_MANUFACTURER_DEFINE(bfi_mfr, "Baudelaire Open Hardware");
-USBD_DESC_PRODUCT_DEFINE(bfi_product, "Baudelaire BFI-1 RS485 Probe (Pico 2 W)");
-USBD_DESC_CONFIG_DEFINE(bfi_fs_cfg_desc, "BFI-1 CDC ACM");
+USBD_DESC_PRODUCT_DEFINE(bfi_product, "Baudelaire BFI-1 Probe & Web Appliance");
+USBD_DESC_CONFIG_DEFINE(bfi_fs_cfg_desc, "BFI-1 USB Composite (NCM + ACM)");
 USBD_CONFIGURATION_DEFINE(bfi_fs_config,
 			  USB_SCD_SELF_POWERED,
 			  250,
@@ -55,6 +56,13 @@ void bfi_clear_abort(void)
 void bfi_request_abort(void)
 {
 	atomic_set(&abort_flag, 1);
+}
+
+void usb_cdc_register_ws_sink(bfi_line_sink_t sink)
+{
+	k_mutex_lock(&tx_mutex, K_FOREVER);
+	ws_line_sink = sink;
+	k_mutex_unlock(&tx_mutex);
 }
 
 static void cdc_irq_handler(const struct device *dev, void *user_data)
@@ -89,7 +97,6 @@ static void cdc_irq_handler(const struct device *dev, void *user_data)
 			if (pulled > 0) {
 				int wrote = uart_fifo_fill(dev, out, (int)pulled);
 				if (wrote < (int)pulled) {
-					/* Rare partial FIFO fill: spin-free retry next IRQ */
 					for (int idx = wrote; idx < (int)pulled; idx++) {
 						while (uart_fifo_fill(dev, &out[idx], 1) == 0) {
 							k_busy_wait(5);
@@ -132,10 +139,15 @@ int usb_cdc_init(void)
 		return err;
 	}
 
+	/* Register both CDC NCM Ethernet and CDC ACM Serial onto composite config 1 */
 	err = usbd_register_all_classes(&bfi_usbd, USBD_SPEED_FS, 1, NULL);
 	if (err != 0) {
 		return err;
 	}
+
+	/* Mark USB composite IAD triple (Miscellaneous / Common Class / IAD) for Windows/macOS/Linux */
+	(void)usbd_device_set_code_triple(&bfi_usbd, USBD_SPEED_FS,
+					  USB_BCC_MISCELLANEOUS, 0x02, 0x01);
 
 	err = usbd_init(&bfi_usbd);
 	if (err != 0) {
@@ -204,7 +216,7 @@ size_t usb_cdc_read_line(char *out_buf, size_t max_len, int timeout_ms)
 
 void usb_cdc_send_line(const char *line)
 {
-	if (cdc_dev == NULL || line == NULL) {
+	if (line == NULL) {
 		return;
 	}
 
@@ -215,25 +227,31 @@ void usb_cdc_send_line(const char *line)
 
 	k_mutex_lock(&tx_mutex, K_FOREVER);
 
-	size_t offset = 0;
-	while (offset < len) {
-		uint32_t put = ring_buf_put(&cdc_tx_ring,
-					    (const uint8_t *)&line[offset],
-					    (uint32_t)(len - offset));
-		offset += put;
-		uart_irq_tx_enable(cdc_dev);
-		if (offset < len) {
-			k_msleep(1);
+	/* Forward to USB CDC ACM serial when attached and ready; never stall WebSocket if serial isn't opened */
+	if (cdc_dev != NULL && usb_cdc_is_dtr_ready()) {
+		size_t offset = 0;
+		int retries = 0;
+		while (offset < len && retries < 15) {
+			uint32_t put = ring_buf_put(&cdc_tx_ring,
+						    (const uint8_t *)&line[offset],
+						    (uint32_t)(len - offset));
+			offset += put;
+			uart_irq_tx_enable(cdc_dev);
+			if (offset < len) {
+				k_msleep(1);
+				retries++;
+			}
+		}
+
+		if (offset == len && line[len - 1] != '\n') {
+			uint8_t nl = '\n';
+			(void)ring_buf_put(&cdc_tx_ring, &nl, 1);
+			uart_irq_tx_enable(cdc_dev);
 		}
 	}
 
-	if (line[len - 1] != '\n') {
-		uint8_t nl = '\n';
-		while (ring_buf_put(&cdc_tx_ring, &nl, 1) == 0) {
-			uart_irq_tx_enable(cdc_dev);
-			k_msleep(1);
-		}
-		uart_irq_tx_enable(cdc_dev);
+	if (ws_line_sink != NULL) {
+		ws_line_sink(line, len);
 	}
 
 	k_mutex_unlock(&tx_mutex);

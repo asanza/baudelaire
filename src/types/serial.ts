@@ -4,7 +4,7 @@ export type DataBitsType = 7 | 8;
 export type FlowControlType = 'none' | 'hardware';
 export type LineEndingType = 'none' | 'cr' | 'lf' | 'crlf';
 
-export type TransportKind = 'simulator' | 'webserial' | 'electron';
+export type TransportKind = 'simulator' | 'webserial' | 'electron' | 'websocket';
 export type SimulatorProfile =
   | 'rs485-modbus'
   | 'modbus-relay'
@@ -30,6 +30,7 @@ export interface PortDescriptor {
   manufacturer?: string;
   transport: TransportKind;
   simulatorProfile?: SimulatorProfile;
+  wsUrl?: string;
 }
 
 export type FrameDirection = 'TX' | 'RX' | 'BUS' | 'SYS';

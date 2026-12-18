@@ -1,6 +1,7 @@
 node_modules/
 build/
 dist/
+.pico-dist/
 dist-electron/
 release/
 coverage/

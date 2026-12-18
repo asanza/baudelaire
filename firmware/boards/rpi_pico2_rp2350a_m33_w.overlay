@@ -1,9 +1,11 @@
 /*
  * Devicetree overlay for Raspberry Pi Pico 2 W (rpi_pico2/rp2350a/m33/w)
- * USB-only mode (CYW43439 wireless disabled for now)
+ * Composite USB Hardware Web Appliance + Probe Mode (CDC NCM + CDC ACM)
  *
  * Pinout (STRICTLY 3.3 V LOGIC ONLY — RP2350 GPIOs are NOT 5 V-tolerant):
- *   USB Micro-B : RP2350 Native USB Device (CDC ACM BFI/1.0 host control link)
+ *   USB Micro-B : RP2350 Native USB Composite:
+ *                   - CDC NCM Ethernet (http://192.168.7.1 + ws://192.168.7.1/ws)
+ *                   - CDC ACM Virtual Serial (/dev/ttyACM* / COMx BFI/1.0 link)
  *   GP0 (Pin 1) : UART0 TX  -> 3.3 V RS-485 transceiver DI (MAX3485 / ISO3082)
  *   GP1 (Pin 2) : UART0 RX  -> 3.3 V RS-485 transceiver RO
  *   GP2 (Pin 4) : GPIO      -> RS-485 DE + /RE direction control (Active High = TX)
@@ -40,6 +42,12 @@
 
 &zephyr_udc0 {
 	status = "okay";
+
+	cdc_ncm_0: cdc_ncm_0 {
+		compatible = "zephyr,cdc-ncm-ethernet";
+		local-mac-address = [ 02 42 46 49 00 01 ];
+		remote-mac-address = "02:42:46:49:00:02";
+	};
 
 	cdc_acm_uart0: cdc_acm_uart0 {
 		compatible = "zephyr,cdc-acm-uart";

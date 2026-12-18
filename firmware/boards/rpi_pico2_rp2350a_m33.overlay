@@ -1,6 +1,6 @@
 /*
  * Fallback Devicetree overlay for Raspberry Pi Pico 2 (rpi_pico2/rp2350a/m33)
- * Shares identical RP2350A UART0 (GP0/GP1), DE (GP2), Fault (GP3), and USB CDC ACM mapping.
+ * Shares identical RP2350A UART0 (GP0/GP1), DE (GP2), Fault (GP3), and USB NCM+ACM mapping.
  */
 
 / {
@@ -32,6 +32,12 @@
 
 &zephyr_udc0 {
 	status = "okay";
+
+	cdc_ncm_0: cdc_ncm_0 {
+		compatible = "zephyr,cdc-ncm-ethernet";
+		local-mac-address = [ 02 42 46 49 00 01 ];
+		remote-mac-address = "02:42:46:49:00:02";
+	};
 
 	cdc_acm_uart0: cdc_acm_uart0 {
 		compatible = "zephyr,cdc-acm-uart";

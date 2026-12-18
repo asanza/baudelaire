@@ -38,7 +38,7 @@ interface NavigatorWithSerial {
 }
 
 export class SerialTransportManager {
-  private activeKind: 'none' | 'electron' | 'webserial' | 'simulator' = 'none';
+  private activeKind: 'none' | 'electron' | 'webserial' | 'websocket' | 'simulator' = 'none';
   private activeConfig: SerialPortConfig | null = null;
   private callbacks: SerialTransportCallbacks;
 
@@ -46,6 +46,10 @@ export class SerialTransportManager {
   private webPort: WebSerialPort | null = null;
   private webReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
   private webKeepReading = false;
+
+  // WebSocket handles (Pico 2 W USB NCM HTTP/WS Appliance)
+  private ws: WebSocket | null = null;
+  private wsUserClosed = false;
 
   // Electron cleanup handles
   private electronUnsubData: (() => void) | null = null;
@@ -96,10 +100,43 @@ export class SerialTransportManager {
     return Boolean(import.meta.env.DEV || hasQueryDev);
   }
 
+  public isPicoApplianceOrigin(): boolean {
+    if (typeof window === 'undefined' || this.isElectronAvailable()) {
+      return false;
+    }
+    if (new URLSearchParams(window.location.search).has('pico')) {
+      return true;
+    }
+    const { protocol, hostname } = window.location;
+    return protocol === 'http:' && (hostname === '192.168.7.1' || hostname.endsWith('.local'));
+  }
+
+  public getDefaultPicoWsUrl(): string {
+    if (typeof window !== 'undefined' && this.isPicoApplianceOrigin()) {
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      return `${proto}//${window.location.host}/ws`;
+    }
+    return 'ws://192.168.7.1/ws';
+  }
+
   public async listAvailablePorts(): Promise<PortDescriptor[]> {
     const ports: PortDescriptor[] = [];
+    const picoHosted = this.isPicoApplianceOrigin();
+    const electron = this.isElectronAvailable();
+    const dev = await this.isDevMode();
 
-    if (this.isElectronAvailable() && window.electronSerial) {
+    if (picoHosted) {
+      const wsUrl = this.getDefaultPicoWsUrl();
+      ports.push({
+        id: 'ws://pico-appliance',
+        label: 'Pico 2 W Onboard Probe (ws://192.168.7.1/ws)',
+        manufacturer: 'Direct USB Network Bridge to RP2350A BFI/1.0 Hardware',
+        transport: 'websocket',
+        wsUrl,
+      });
+    }
+
+    if (electron && window.electronSerial) {
       try {
         const nativePorts = await window.electronSerial.listPorts();
         for (const p of nativePorts) {
@@ -115,7 +152,17 @@ export class SerialTransportManager {
       }
     }
 
-    if (await this.isDevMode()) {
+    if (!picoHosted && (electron || dev)) {
+      ports.push({
+        id: 'ws://pico-appliance',
+        label: 'Pico 2 W USB Network (ws://192.168.7.1/ws)',
+        manufacturer: 'USB NCM Ethernet WebSocket Bridge (No Serial Driver Needed)',
+        transport: 'websocket',
+        wsUrl: 'ws://192.168.7.1/ws',
+      });
+    }
+
+    if (dev || electron) {
       ports.push(
         {
           id: 'sim://rs485-modbus',
@@ -173,6 +220,8 @@ export class SerialTransportManager {
       await this.connectElectron(descriptor.label, config);
     } else if (descriptor.transport === 'webserial') {
       await this.connectWebSerial(config);
+    } else if (descriptor.transport === 'websocket') {
+      await this.connectWebSocket(descriptor.wsUrl || this.getDefaultPicoWsUrl());
     } else {
       this.connectSimulator(descriptor.simulatorProfile || 'rs485-modbus', config);
     }
@@ -288,6 +337,93 @@ export class SerialTransportManager {
     this.electronUnsubClose = bridge.onClose(() => {
       this.activeKind = 'none';
       this.callbacks.onClose();
+    });
+  }
+
+  private async connectWebSocket(wsUrl: string): Promise<void> {
+    this.wsUserClosed = false;
+
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const ws = new WebSocket(wsUrl);
+      ws.binaryType = 'arraybuffer';
+      this.ws = ws;
+
+      const timeoutId = window.setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+        if (this.ws === ws) {
+          this.ws = null;
+        }
+        reject(new Error(`Timed out connecting to Pico 2 W at ${wsUrl}. Verify USB cable and 192.168.7.x interface.`));
+      }, 4500);
+
+      ws.onopen = () => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timeoutId);
+        this.activeKind = 'websocket';
+        resolve();
+      };
+
+      ws.onerror = () => {
+        if (!settled) {
+          settled = true;
+          window.clearTimeout(timeoutId);
+          if (this.ws === ws) {
+            this.ws = null;
+          }
+          reject(new Error(`Unable to reach Pico 2 W WebSocket at ${wsUrl}`));
+        } else {
+          this.callbacks.onError(`WebSocket error on ${wsUrl}`);
+        }
+      };
+
+      ws.onmessage = (event) => {
+        if (typeof event.data === 'string') {
+          const encoded = new TextEncoder().encode(event.data);
+          if (encoded.length > 0) {
+            this.callbacks.onData({
+              bytes: Array.from(encoded),
+              direction: this.activeConfig?.passiveMode ? 'BUS' : 'RX',
+              busNode: 'BFI-1 Pico 2 W (WS)',
+            });
+          }
+        } else if (event.data instanceof ArrayBuffer) {
+          const arr = Array.from(new Uint8Array(event.data));
+          if (arr.length > 0) {
+            this.callbacks.onData({
+              bytes: arr,
+              direction: this.activeConfig?.passiveMode ? 'BUS' : 'RX',
+              busNode: 'BFI-1 Pico 2 W (WS)',
+            });
+          }
+        }
+      };
+
+      ws.onclose = () => {
+        window.clearTimeout(timeoutId);
+        if (this.ws === ws) {
+          this.ws = null;
+        }
+        if (!settled) {
+          settled = true;
+          reject(new Error(`WebSocket connection closed (${wsUrl})`));
+          return;
+        }
+        const wasActive = this.activeKind === 'websocket';
+        if (wasActive) {
+          this.activeKind = 'none';
+          if (!this.wsUserClosed) {
+            this.callbacks.onClose();
+          }
+        }
+      };
     });
   }
 
@@ -470,6 +606,15 @@ export class SerialTransportManager {
       } finally {
         writer.releaseLock();
       }
+      return;
+    }
+
+    if (this.activeKind === 'websocket') {
+      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+        throw new Error('Pico 2 W WebSocket is not connected.');
+      }
+      const text = new TextDecoder().decode(new Uint8Array(bytes));
+      this.ws.send(text);
       return;
     }
 
@@ -726,6 +871,14 @@ export class SerialTransportManager {
         // ignore close error
       }
       this.webPort = null;
+    } else if (this.activeKind === 'websocket') {
+      this.wsUserClosed = true;
+      try {
+        this.ws?.close(1000, 'Client disconnect');
+      } catch {
+        // ignore close error
+      }
+      this.ws = null;
     }
 
     this.activeKind = 'none';

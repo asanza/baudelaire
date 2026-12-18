@@ -11,6 +11,9 @@
 #include <zephyr/drivers/hwinfo.h>
 #include <zephyr/kernel.h>
 
+/* Shared zero-heap ingress queue fed by both USB CDC ACM and WebSocket /ws */
+K_MSGQ_DEFINE(bfi_cmd_msgq, BFI_MAX_JSON_LINE, 2, 4);
+
 /* ---------- Minimal Zero-Heap JSON Field Helpers ---------- */
 
 static const char *find_json_key(const char *json, const char *key)
@@ -372,3 +375,54 @@ void bfi_protocol_handle_line(const char *line)
 
 	usb_cdc_sendf("{\"event\":\"error\",\"message\":\"Unknown command: %s\"}", cmd);
 }
+
+void bfi_protocol_enqueue_line(const char *line)
+{
+	static K_MUTEX_DEFINE(enqueue_mutex);
+	static char msg_slot[BFI_MAX_JSON_LINE];
+
+	if (line == NULL || line[0] != '{') {
+		return;
+	}
+
+	char cmd[32] = {0};
+	if (json_get_str(line, "cmd", cmd, sizeof(cmd)) && strcmp(cmd, "abort") == 0) {
+		bfi_request_abort();
+		usb_cdc_send_line("{\"event\":\"aborted\",\"ok\":true}");
+		return;
+	}
+
+	k_mutex_lock(&enqueue_mutex, K_FOREVER);
+
+	size_t len = strlen(line);
+	if (len >= sizeof(msg_slot)) {
+		len = sizeof(msg_slot) - 1U;
+	}
+	memcpy(msg_slot, line, len);
+	msg_slot[len] = '\0';
+
+	int rc = k_msgq_put(&bfi_cmd_msgq, msg_slot, K_NO_WAIT);
+	k_mutex_unlock(&enqueue_mutex);
+
+	if (rc != 0) {
+		usb_cdc_send_line("{\"event\":\"error\",\"message\":\"Probe busy executing active RS-485 test\"}");
+	}
+}
+
+bool bfi_protocol_dequeue_line(char *out_buf, size_t max_len, int timeout_ms)
+{
+	static char slot[BFI_MAX_JSON_LINE];
+
+	if (k_msgq_get(&bfi_cmd_msgq, slot, K_MSEC(timeout_ms)) != 0) {
+		return false;
+	}
+
+	size_t copy_len = strlen(slot);
+	if (copy_len >= max_len) {
+		copy_len = max_len - 1U;
+	}
+	memcpy(out_buf, slot, copy_len);
+	out_buf[copy_len] = '\0';
+	return copy_len > 0U;
+}
+

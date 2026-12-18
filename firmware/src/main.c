@@ -1,5 +1,6 @@
 #include "bfi_protocol.h"
 #include "bfi_types.h"
+#include "net_appliance.h"
 #include "rs485_engine.h"
 #include "usb_cdc.h"
 
@@ -8,9 +9,9 @@
 
 /*
  * Pico 2 W routes its onboard green LED through the CYW43439 wireless chip.
- * In USB-only mode we keep wireless disabled and run purely over USB telemetry
- * and software abort commands, while optionally toggling led0/sw0 if a custom
- * board overlay attaches direct RP2350 GPIOs.
+ * In USB composite mode (CDC NCM Web Appliance + CDC ACM Serial) we keep
+ * wireless disabled and expose both http://192.168.7.1 and USB serial BFI/1.0,
+ * while optionally toggling led0/sw0 if a custom overlay maps RP2350 GPIOs.
  */
 #if DT_NODE_HAS_STATUS(DT_ALIAS(led0), okay)
 static const struct gpio_dt_spec status_led = GPIO_DT_SPEC_GET(DT_ALIAS(led0), gpios);
@@ -31,6 +32,25 @@ static void on_abort_btn_pressed(const struct device *dev, struct gpio_callback 
 	bfi_request_abort();
 }
 #endif
+
+static void cdc_rx_reader_fn(void *p1, void *p2, void *p3)
+{
+	ARG_UNUSED(p1);
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+
+	static char cdc_line[BFI_MAX_JSON_LINE];
+
+	while (true) {
+		size_t len = usb_cdc_read_line(cdc_line, sizeof(cdc_line), 250);
+		if (len > 0U) {
+			bfi_protocol_enqueue_line(cdc_line);
+		}
+	}
+}
+
+K_THREAD_DEFINE(cdc_rx_reader_id, 2048, cdc_rx_reader_fn,
+		NULL, NULL, NULL, 6, 0, 0);
 
 int main(void)
 {
@@ -57,14 +77,15 @@ int main(void)
 		return -1;
 	}
 
+	(void)net_appliance_init();
+
 	static char line_buf[BFI_MAX_JSON_LINE];
 #if HAS_DIRECT_LED
 	bool led_state = false;
 #endif
 
 	while (true) {
-		size_t len = usb_cdc_read_line(line_buf, sizeof(line_buf), 250);
-		if (len > 0U) {
+		if (bfi_protocol_dequeue_line(line_buf, sizeof(line_buf), 250)) {
 #if HAS_DIRECT_LED
 			if (gpio_is_ready_dt(&status_led)) {
 				gpio_pin_set_dt(&status_led, 1);

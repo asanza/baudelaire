@@ -264,6 +264,12 @@ export default function App() {
   const modbusQueueRef = useRef<Promise<void>>(Promise.resolve());
   const passiveModbusQueryRef = useRef<PassiveModbusMasterQuery | null>(null);
   const auditStormMuteRef = useRef(false);
+  const picoAutoConnectAttemptedRef = useRef(false);
+  const configRef = useRef(config);
+
+  useEffect(() => {
+    configRef.current = config;
+  }, [config]);
 
   useEffect(() => {
     isConnectedRef.current = isConnected;
@@ -444,15 +450,50 @@ export default function App() {
   }
 
   const refreshPorts = useCallback(async () => {
-    if (!transportRef.current) return;
-    const list = await transportRef.current.listAvailablePorts();
+    const transport = transportRef.current;
+    if (!transport) return;
+    const list = await transport.listAvailablePorts();
     setPorts(list);
+
     if (list.length === 0) {
       setSelectedPortId('');
-    } else if (!list.some((p) => p.id === selectedPortId)) {
+      return;
+    }
+
+    const picoAppliancePort = list.find((p) => p.transport === 'websocket');
+    if (transport.isPicoApplianceOrigin() && picoAppliancePort && !picoAutoConnectAttemptedRef.current) {
+      picoAutoConnectAttemptedRef.current = true;
+      setSelectedPortId(picoAppliancePort.id);
+      setViewMode('modbus');
+      setModbusPolling(false);
+      setIsConnecting(true);
+      try {
+        await transport.connect(picoAppliancePort, configRef.current);
+        setIsConnected(true);
+        appendFrame({
+          direction: 'SYS',
+          bytes: [],
+          text: `Connected directly to Pico 2 W appliance (${picoAppliancePort.wsUrl || 'ws://192.168.7.1/ws'}).`,
+        });
+        window.setTimeout(() => {
+          void handleProbeBfi();
+        }, 80);
+      } catch (err) {
+        appendFrame({
+          direction: 'SYS',
+          bytes: [],
+          text: `Auto-connect to Pico 2 W failed: ${err instanceof Error ? err.message : String(err)}`,
+        });
+      } finally {
+        setIsConnecting(false);
+      }
+      return;
+    }
+
+    if (!list.some((p) => p.id === selectedPortId)) {
       setSelectedPortId(list[0].id);
     }
-  }, [selectedPortId]);
+  }, [appendFrame, selectedPortId]);
 
   useEffect(() => {
     void refreshPorts();
@@ -472,7 +513,10 @@ export default function App() {
   const handleSelectPort = (portId: string) => {
     setSelectedPortId(portId);
     const descriptor = ports.find((p) => p.id === portId);
-    if (descriptor?.simulatorProfile === 'vt100-shell') {
+    if (descriptor?.transport === 'websocket') {
+      setViewMode('modbus');
+      setModbusPolling(false);
+    } else if (descriptor?.simulatorProfile === 'vt100-shell') {
       setViewMode('vt100');
     } else if (descriptor?.simulatorProfile === 'telemetry-stream') {
       setViewMode('plotter');
@@ -553,9 +597,15 @@ export default function App() {
       appendFrame({
         direction: 'SYS',
         bytes: [],
-        text: `Connected to ${selectedPort.label} at ${config.baudRate} ${config.dataBits}${config.parity[0].toUpperCase()}${config.stopBits}${config.passiveMode ? ' (Passive RS-485 Listen)' : ''}.`,
+        text:
+          selectedPort.transport === 'websocket'
+            ? `Connected to ${selectedPort.label} over USB WebSocket bridge.`
+            : `Connected to ${selectedPort.label} at ${config.baudRate} ${config.dataBits}${config.parity[0].toUpperCase()}${config.stopBits}${config.passiveMode ? ' (Passive RS-485 Listen)' : ''}.`,
       });
-      if (selectedPort.simulatorProfile === 'bfi-pico2w' && !config.passiveMode) {
+      if (
+        (selectedPort.simulatorProfile === 'bfi-pico2w' || selectedPort.transport === 'websocket') &&
+        !config.passiveMode
+      ) {
         window.setTimeout(() => {
           void handleProbeBfi();
         }, 80);

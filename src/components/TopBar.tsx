@@ -52,9 +52,9 @@ export function TopBar({
         </span>
         <span aria-hidden="true">/</span>
         <span className="whitespace-nowrap shrink-0">
-          {config.baudRate} {config.dataBits}
-          {config.parity[0].toUpperCase()}
-          {config.stopBits}
+          {selectedPort?.transport === 'websocket'
+            ? 'USB WS Bridge'
+            : `${config.baudRate} ${config.dataBits}${config.parity[0].toUpperCase()}${config.stopBits}`}
         </span>
         <span aria-hidden="true">/</span>
         <span
