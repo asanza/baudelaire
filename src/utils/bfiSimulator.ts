@@ -4,11 +4,11 @@ import { computeModbusTimingBounds } from './bfiClient';
 import { computeModbusCrc16, verifyModbusCrc16 } from './serialProtocol';
 
 /**
- * Simulates a WeAct BlackPill STM32F411CEU6 running the Zephyr BFI-1 firmware
- * over USB CDC ACM (`BFI/1.0` NDJSON), so users can test the Hardware Bench and
- * BFI-accelerated IEC 62443 audit without flashing hardware first.
+ * Simulates a Raspberry Pi Pico 2 W (RP2350A Cortex-M33) running the Zephyr BFI-1
+ * firmware over native USB CDC ACM (`BFI/1.0` NDJSON) for Hardware Bench and
+ * BFI-accelerated IEC 62443 testing without flashing hardware first.
  */
-export class BfiBlackpillSimulator {
+export class BfiPico2WSimulator {
   private securityProfile: SimulatorSecurityProfile = 'unprotected';
   private lineBuffer = '';
   private abortRequested = false;
@@ -71,10 +71,10 @@ export class BfiBlackpillSimulator {
           JSON.stringify({
             bfi: '1.0',
             ok: true,
-            board: 'BFI-1-BlackPill-F411CE (Sim)',
+            board: 'BFI-1-Pico2W-RP2350 (Sim)',
             fw: '1.0.0',
-            mcu: 'STM32F411CEU6',
-            uid: '38002A001451393238363531',
+            mcu: 'RP2350A Cortex-M33',
+            uid: 'E6633861A3185A28',
             features: [
               'timing_profile',
               '1.5t_gap',
@@ -107,7 +107,7 @@ export class BfiBlackpillSimulator {
             ok: true,
             rx_idle_high: true,
             de_toggle_ok: true,
-            cpu_mhz: 96,
+            cpu_mhz: 150,
           })
         );
       });

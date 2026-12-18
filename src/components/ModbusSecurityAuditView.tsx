@@ -232,7 +232,7 @@ export function ModbusSecurityAuditView({
               <Cpu className="w-3.5 h-3.5 shrink-0 mt-0.5 text-sky-600 dark:text-sky-400" />
               <div>
                 <div>
-                  <span className="font-semibold">BlackPill BFI-1 Hardware Mode Active</span> ({bfiInfo.board} · FW {bfiInfo.fw}) — Executes microsecond 1.5T/3.5T stalls, UART BREAK/parity faults, 250 µs turnaround collisions, wire saturation, SRAM mutation fuzzing, and streamed grammar verification batches on USART2.
+                  <span className="font-semibold">Pico 2 W BFI-1 Hardware Mode Active</span> ({bfiInfo.board} · {bfiInfo.mcu} · FW {bfiInfo.fw}) — Executes microsecond 1.5T/3.5T stalls, UART BREAK/parity faults, 250 µs turnaround collisions, wire saturation, SRAM mutation fuzzing, and streamed grammar verification batches on UART0.
                 </div>
                 <div className="opacity-80 mt-0.5">
                   {BFI_AUDIT_PRESETS[bfiIntensity].description}

@@ -4,28 +4,38 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <hardware/regs/uart.h>
+#include <hardware/structs/sio.h>
+#include <hardware/structs/uart.h>
 #include <soc.h>
 #include <zephyr/device.h>
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/drivers/uart.h>
 #include <zephyr/kernel.h>
 
-static const struct device *const usart2_dev = DEVICE_DT_GET(DT_NODELABEL(usart2));
+#define BFI_UART_RX_GPIO_PIN 1U /* GP1 = UART0 RX */
+#define BFI_RS485_DE_PIN     2U /* GP2 = RS-485 DE + /RE */
+
+static const struct device *const rs485_uart = DEVICE_DT_GET(DT_ALIAS(rs485_uart));
 static const struct gpio_dt_spec rs485_de = GPIO_DT_SPEC_GET(DT_ALIAS(rs485_de), gpios);
 static const struct gpio_dt_spec fault_short = GPIO_DT_SPEC_GET(DT_ALIAS(fault_short), gpios);
 
-static uint32_t cpu_mhz = 96U;
+static uint32_t cpu_mhz = 150U;
 
-/* ---------- Sub-microsecond DWT Cycle Timer ---------- */
+/* ---------- Sub-microsecond ARM Cortex-M33 DWT Cycle Timer ---------- */
 
 static inline void dwt_timer_init(void)
 {
+#if defined(DCB) && defined(DCB_DEMCR_TRCENA_Msk)
+	DCB->DEMCR |= DCB_DEMCR_TRCENA_Msk;
+#elif defined(CoreDebug) && defined(CoreDebug_DEMCR_TRCENA_Msk)
 	CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
-	DWT->CYCCNT = 0;
+#endif
+	DWT->CYCCNT = 0U;
 	DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
 
 	uint32_t hz = sys_clock_hw_cycles_per_sec();
-	cpu_mhz = (hz >= 1000000U) ? (hz / 1000000U) : 96U;
+	cpu_mhz = (hz >= 1000000U) ? (hz / 1000000U) : 150U;
 }
 
 static inline uint32_t dwt_now(void)
@@ -43,7 +53,7 @@ static inline void delay_us_exact(uint32_t us)
 	uint32_t start = DWT->CYCCNT;
 	uint32_t target = us * cpu_mhz;
 	while ((uint32_t)(DWT->CYCCNT - start) < target) {
-		/* Tight hardware cycle spin for < 1 us deterministic pauses */
+		/* Tight hardware cycle spin for deterministic < 1 us pauses */
 	}
 }
 
@@ -75,7 +85,7 @@ static bool modbus_crc_valid(const uint8_t *buf, size_t len)
 	return calc == rx_crc;
 }
 
-/* ---------- USART2 & RS-485 DE/RE Low-Level Helpers ---------- */
+/* ---------- RP2350 PL011 UART0 & SIO RS-485 DE/RE Helpers ---------- */
 
 static inline void de_assert_tx(void)
 {
@@ -87,22 +97,25 @@ static inline void de_release_rx(void)
 	gpio_pin_set_dt(&rs485_de, 0);
 }
 
-static inline void usart2_clear_errors_and_drain(void)
+static inline void pl011_clear_errors_and_drain(void)
 {
-	volatile uint32_t sr = USART2->SR;
-	volatile uint32_t dr = USART2->DR;
-	ARG_UNUSED(sr);
-	ARG_UNUSED(dr);
+	while ((uart0_hw->fr & UART_UARTFR_RXFE_BITS) == 0U) {
+		volatile uint32_t discard = uart0_hw->dr;
+		ARG_UNUSED(discard);
+	}
+	/* Writing any value to RSR clears OE/BE/PE/FE sticky flags */
+	uart0_hw->rsr = 0x0FU;
 }
 
-static void usart2_tx_raw_blocking(const uint8_t *data, size_t len)
+static void pl011_tx_raw_blocking(const uint8_t *data, size_t len)
 {
 	for (size_t i = 0; i < len; i++) {
-		while ((USART2->SR & USART_SR_TXE) == 0U) {
+		while ((uart0_hw->fr & UART_UARTFR_TXFF_BITS) != 0U) {
 		}
-		USART2->DR = data[i];
+		uart0_hw->dr = data[i];
 	}
-	while ((USART2->SR & USART_SR_TC) == 0U) {
+	/* Wait until TX FIFO AND shift register (including final stop bit) finish */
+	while ((uart0_hw->fr & UART_UARTFR_BUSY_BITS) != 0U) {
 	}
 }
 
@@ -121,9 +134,10 @@ static uint32_t compute_char_us(uint32_t baud)
 }
 
 /*
- * Transmits a Modbus request, drops DE=0 on exact TC bit, timestamps RX start bit
- * via PA3 pin level polling (~20ns resolution), and receives bytes until t3.5 idle
- * silence or timeout_ms.
+ * Transmits a Modbus request on RP2350 UART0 (GP0), drops DE=0 immediately after
+ * PL011 BUSY clears (final stop bit on wire), samples GP1 RX start bit via
+ * single-cycle SIO (~6.7 ns resolution at 150 MHz), and captures reply bytes
+ * until t3.5 idle silence or timeout_ms.
  */
 static size_t rs485_transact(const uint8_t *tx_buf,
 			     size_t tx_len,
@@ -146,18 +160,18 @@ static size_t rs485_transact(const uint8_t *tx_buf,
 	*out_frame_us = 0U;
 	*out_uart_err_flags = 0U;
 
-	usart2_clear_errors_and_drain();
+	pl011_clear_errors_and_drain();
 
 	de_assert_tx();
 	delay_us_exact(25U); /* Transceiver DE turn-on guard */
 
-	usart2_tx_raw_blocking(tx_buf, tx_len);
+	pl011_tx_raw_blocking(tx_buf, tx_len);
 
 	/* Drop DE immediately when stop bit finishes shifting out */
 	de_release_rx();
 	uint32_t tx_done_cyc = dwt_now();
 	delay_us_exact(4U);
-	usart2_clear_errors_and_drain();
+	pl011_clear_errors_and_drain();
 
 	bool saw_start_edge = false;
 	uint32_t rx_first_edge_cyc = 0U;
@@ -165,31 +179,31 @@ static size_t rs485_transact(const uint8_t *tx_buf,
 	size_t rx_count = 0U;
 	uint32_t timeout_cyc = timeout_ms * 1000U * cpu_mhz;
 	uint32_t idle_cutoff_cyc = rx_idle_cutoff_us * cpu_mhz;
+	const uint32_t err_mask = UART_UARTDR_OE_BITS | UART_UARTDR_BE_BITS |
+				  UART_UARTDR_PE_BITS | UART_UARTDR_FE_BITS;
 
 	while (true) {
 		uint32_t now = dwt_now();
 
-		/* Sample PA3 (USART2_RX) directly for exact falling start-bit turnaround */
-		if (!saw_start_edge && ((GPIOA->IDR & (1U << 3)) == 0U)) {
+		/* Single-cycle SIO sample on GP1 (UART0_RX) for exact start-bit turnaround */
+		if (!saw_start_edge && ((sio_hw->gpio_in & (1U << BFI_UART_RX_GPIO_PIN)) == 0U)) {
 			saw_start_edge = true;
 			rx_first_edge_cyc = now;
 			*out_turnaround_us = cycles_to_us(rx_first_edge_cyc - tx_done_cyc);
 		}
 
-		uint32_t sr = USART2->SR;
-		if (sr & (USART_SR_ORE | USART_SR_FE | USART_SR_PE | USART_SR_NE)) {
-			*out_uart_err_flags |= (sr & (USART_SR_ORE | USART_SR_FE | USART_SR_PE | USART_SR_NE));
-		}
-
-		if (sr & USART_SR_RXNE) {
-			uint8_t b = (uint8_t)(USART2->DR & 0xFFU);
+		if ((uart0_hw->fr & UART_UARTFR_RXFE_BITS) == 0U) {
+			uint32_t dr = uart0_hw->dr;
+			if (dr & err_mask) {
+				*out_uart_err_flags |= (dr & err_mask) >> 8;
+			}
 			if (!saw_start_edge) {
 				saw_start_edge = true;
 				rx_first_edge_cyc = now;
 				*out_turnaround_us = cycles_to_us(rx_first_edge_cyc - tx_done_cyc);
 			}
 			if (rx_count < rx_max) {
-				rx_buf[rx_count++] = b;
+				rx_buf[rx_count++] = (uint8_t)(dr & 0xFFU);
 			}
 			last_rx_cyc = now;
 			continue;
@@ -223,7 +237,7 @@ static bool quick_health_probe(const bfi_run_params_t *p, uint32_t *out_latency_
 	}
 
 	uint8_t rx[BFI_MAX_FRAME_BYTES];
-	uint32_t ta = 0, fr = 0, errs = 0;
+	uint32_t ta = 0U, fr = 0U, errs = 0U;
 	size_t rlen = rs485_transact(probe, probe_len, rx, sizeof(rx),
 				     p->baud, p->timeout_ms, &ta, &fr, &errs);
 	if (out_latency_us != NULL) {
@@ -238,7 +252,7 @@ int rs485_engine_init(void)
 {
 	dwt_timer_init();
 
-	if (!device_is_ready(usart2_dev)) {
+	if (!device_is_ready(rs485_uart)) {
 		return -ENODEV;
 	}
 	if (!gpio_is_ready_dt(&rs485_de)) {
@@ -260,6 +274,7 @@ int rs485_set_bus_config(uint32_t baud, bfi_parity_t parity, uint8_t stop_bits)
 		return -EINVAL;
 	}
 
+	/* ARM PL011 uses 8 data bits plus separate parity control bit */
 	struct uart_config cfg = {
 		.baudrate = baud,
 		.parity = UART_CFG_PARITY_NONE,
@@ -270,35 +285,32 @@ int rs485_set_bus_config(uint32_t baud, bfi_parity_t parity, uint8_t stop_bits)
 
 	if (parity == BFI_PARITY_EVEN) {
 		cfg.parity = UART_CFG_PARITY_EVEN;
-		/* STM32 USART parity counts as 9th bit */
-		cfg.data_bits = UART_CFG_DATA_BITS_9;
 	} else if (parity == BFI_PARITY_ODD) {
 		cfg.parity = UART_CFG_PARITY_ODD;
-		cfg.data_bits = UART_CFG_DATA_BITS_9;
 	}
 
-	int err = uart_configure(usart2_dev, &cfg);
+	int err = uart_configure(rs485_uart, &cfg);
 	if (err != 0) {
 		return err;
 	}
 
-	uart_irq_rx_disable(usart2_dev);
-	uart_irq_tx_disable(usart2_dev);
-	usart2_clear_errors_and_drain();
+	uart_irq_rx_disable(rs485_uart);
+	uart_irq_tx_disable(rs485_uart);
+	pl011_clear_errors_and_drain();
 	return 0;
 }
 
 void rs485_cmd_pin_check(void)
 {
-	int rx_idle_high = ((GPIOA->IDR & (1U << 3)) != 0U) ? 1 : 0;
+	int rx_idle_high = ((sio_hw->gpio_in & (1U << BFI_UART_RX_GPIO_PIN)) != 0U) ? 1 : 0;
 
-	/* Briefly verify DE pin output toggle without transmitting bytes on USART2 */
+	/* Verify GP2 DE output toggle cleanly via RP2350 SIO output state */
 	de_assert_tx();
 	delay_us_exact(5U);
-	int de_high = ((GPIOA->ODR & (1U << 1)) != 0U) ? 1 : 0;
+	int de_high = ((sio_hw->gpio_out & (1U << BFI_RS485_DE_PIN)) != 0U) ? 1 : 0;
 	de_release_rx();
 	delay_us_exact(5U);
-	int de_low = ((GPIOA->ODR & (1U << 1)) == 0U) ? 1 : 0;
+	int de_low = ((sio_hw->gpio_out & (1U << BFI_RS485_DE_PIN)) == 0U) ? 1 : 0;
 
 	usb_cdc_sendf(
 		"{\"event\":\"pin_check\",\"ok\":%s,\"rx_idle_high\":%s,\"de_toggle_ok\":%s,\"cpu_mhz\":%u}",
@@ -386,7 +398,7 @@ static void run_timing_profile(const bfi_run_params_t *p)
 		}
 
 		uint8_t rx[BFI_MAX_FRAME_BYTES];
-		uint32_t ta = 0, fr = 0, errs = 0;
+		uint32_t ta = 0U, fr = 0U, errs = 0U;
 		size_t rlen = rs485_transact(p->req_bytes, p->req_len, rx, sizeof(rx),
 					     p->baud, p->timeout_ms, &ta, &fr, &errs);
 
@@ -471,21 +483,21 @@ static void run_intra_frame_gap(const bfi_run_params_t *p)
 		}
 		uint32_t gap_us = (p->gap_count > 0U) ? p->gap_us_list[i] : default_gaps[i];
 
-		usart2_clear_errors_and_drain();
+		pl011_clear_errors_and_drain();
 		de_assert_tx();
 		delay_us_exact(20U);
 
 		/* Part A */
-		usart2_tx_raw_blocking(p->req_bytes, split);
+		pl011_tx_raw_blocking(p->req_bytes, split);
 		/* Exact microsecond intra-frame stall inside the ADU */
 		delay_us_exact(gap_us);
 		/* Part B */
-		usart2_tx_raw_blocking(&p->req_bytes[split], p->req_len - split);
+		pl011_tx_raw_blocking(&p->req_bytes[split], p->req_len - split);
 		de_release_rx();
 
 		uint32_t tx_done = dwt_now();
 		delay_us_exact(4U);
-		usart2_clear_errors_and_drain();
+		pl011_clear_errors_and_drain();
 
 		uint8_t rx[BFI_MAX_FRAME_BYTES];
 		size_t rlen = 0U;
@@ -497,12 +509,16 @@ static void run_intra_frame_gap(const bfi_run_params_t *p)
 
 		while (true) {
 			uint32_t now = dwt_now();
-			if (!saw_edge && ((GPIOA->IDR & (1U << 3)) == 0U)) {
+			if (!saw_edge && ((sio_hw->gpio_in & (1U << BFI_UART_RX_GPIO_PIN)) == 0U)) {
 				saw_edge = true;
 				ta = cycles_to_us(now - tx_done);
 			}
-			if (USART2->SR & USART_SR_RXNE) {
-				uint8_t b = (uint8_t)(USART2->DR & 0xFFU);
+			if ((uart0_hw->fr & UART_UARTFR_RXFE_BITS) == 0U) {
+				uint8_t b = (uint8_t)(uart0_hw->dr & 0xFFU);
+				if (!saw_edge) {
+					saw_edge = true;
+					ta = cycles_to_us(now - tx_done);
+				}
 				if (rlen < sizeof(rx)) {
 					rx[rlen++] = b;
 				}
@@ -577,19 +593,19 @@ static void run_turnaround_collide(const bfi_run_params_t *p)
 			break;
 		}
 
-		usart2_clear_errors_and_drain();
+		pl011_clear_errors_and_drain();
 		de_assert_tx();
 		delay_us_exact(20U);
-		usart2_tx_raw_blocking(p->req_bytes, p->req_len);
+		pl011_tx_raw_blocking(p->req_bytes, p->req_len);
 		de_release_rx();
 
 		uint32_t tx_done = dwt_now();
 		uint32_t wait_limit_cyc = p->timeout_ms * 1000U * cpu_mhz;
 		bool caught = false;
 
-		/* Catch exact falling start bit of DUT reply */
+		/* Catch exact falling start bit of DUT reply via GP1 SIO */
 		while ((uint32_t)(dwt_now() - tx_done) < wait_limit_cyc) {
-			if ((GPIOA->IDR & (1U << 3)) == 0U) {
+			if ((sio_hw->gpio_in & (1U << BFI_UART_RX_GPIO_PIN)) == 0U) {
 				uint32_t ta = cycles_to_us(dwt_now() - tx_done);
 				caught = true;
 				edges_caught++;
@@ -611,7 +627,7 @@ static void run_turnaround_collide(const bfi_run_params_t *p)
 			delay_us_exact(delay_us);
 			de_assert_tx();
 			delay_us_exact(4U);
-			usart2_tx_raw_blocking(p->collide_bytes, p->collide_len);
+			pl011_tx_raw_blocking(p->collide_bytes, p->collide_len);
 			de_release_rx();
 		}
 
@@ -645,20 +661,16 @@ static void run_turnaround_collide(const bfi_run_params_t *p)
 
 static void send_hardware_break_us(uint32_t break_us)
 {
-	/* Configure PA2 temporarily as GPIO output low to produce exact us BREAK pulse */
-	uint32_t moder = GPIOA->MODER;
-	uint32_t odr = GPIOA->ODR;
-
+	/* Wait for any pending TX shift to complete, then assert PL011 LCR_H BRK bit */
+	while ((uart0_hw->fr & UART_UARTFR_BUSY_BITS) != 0U) {
+	}
 	de_assert_tx();
 	delay_us_exact(10U);
 
-	GPIOA->ODR &= ~(1U << 2);
-	GPIOA->MODER = (moder & ~(3U << (2U * 2U))) | (1U << (2U * 2U));
+	hw_set_bits(&uart0_hw->lcr_h, UART_UARTLCR_H_BRK_BITS);
 	delay_us_exact(break_us);
+	hw_clear_bits(&uart0_hw->lcr_h, UART_UARTLCR_H_BRK_BITS);
 
-	/* Restore PA2 to Alternate Function (USART2_TX) before releasing DE */
-	GPIOA->MODER = moder;
-	GPIOA->ODR = odr;
 	delay_us_exact(10U);
 	de_release_rx();
 }
@@ -668,7 +680,7 @@ static void run_uart_bit_faults(const bfi_run_params_t *p)
 	uint32_t t35_us = compute_t35_us(p->baud);
 	uint32_t break_us = p->break_us > 0U ? p->break_us : 2000U;
 	uint8_t rx[BFI_MAX_FRAME_BYTES];
-	uint32_t ta = 0, fr = 0, errs = 0;
+	uint32_t ta = 0U, fr = 0U, errs = 0U;
 
 	/* Vector 1: Hardware BREAK pulse followed by recovery check */
 	send_hardware_break_us(break_us);
@@ -767,13 +779,13 @@ static void run_line_saturation(const bfi_run_params_t *p)
 		}
 		uint32_t m = i % 4U;
 		if (m == 0U) {
-			usart2_tx_raw_blocking(p->req_bytes, p->req_len);
+			pl011_tx_raw_blocking(p->req_bytes, p->req_len);
 		} else if (m == 1U) {
-			usart2_tx_raw_blocking(bad_crc, p->req_len);
+			pl011_tx_raw_blocking(bad_crc, p->req_len);
 		} else if (m == 2U) {
-			usart2_tx_raw_blocking(bad_fc, sizeof(bad_fc));
+			pl011_tx_raw_blocking(bad_fc, sizeof(bad_fc));
 		} else {
-			usart2_tx_raw_blocking(noise, sizeof(noise));
+			pl011_tx_raw_blocking(noise, sizeof(noise));
 		}
 		sent++;
 
@@ -866,7 +878,7 @@ static void run_fuzz_sweep(const bfi_run_params_t *p)
 
 		de_assert_tx();
 		delay_us_exact(15U);
-		usart2_tx_raw_blocking(frame, len);
+		pl011_tx_raw_blocking(frame, len);
 		de_release_rx();
 		sent++;
 		delay_us_exact(gap_us);
@@ -1045,7 +1057,7 @@ static void run_batch_replay(const bfi_run_params_t *p)
 				de_assert_tx();
 				delay_us_exact(15U);
 			}
-			usart2_tx_raw_blocking(&batch_arena[batch_off[i]], batch_len[i]);
+			pl011_tx_raw_blocking(&batch_arena[batch_off[i]], batch_len[i]);
 			sent++;
 			if (gap_us > 0U) {
 				de_release_rx();

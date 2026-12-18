@@ -18,17 +18,17 @@ export function getTestReproductionSpec(
 
   switch (item.id) {
     // -----------------------------------------------------------------------
-    // BlackPill BFI-1 Hardware Probe Suite
+    // Pico 2 W BFI-1 Hardware Probe Suite
     // -----------------------------------------------------------------------
     case 'bfi-timing-profile':
       return {
         objective:
           'Measure exact half-duplex RS-485 response turnaround latency (DE de-assertion on last stop bit to falling RX start-bit edge of slave reply) and characterize tail jitter under IEC 62443-4-2 CR 7.1.',
-        preconditions: `Connect RS-485 transceiver DI->PA2, RO->PA3, DE+/RE->PA1 on STM32F411CEU6 (96 MHz DWT timer active), or monitor A/B lines with a >= 1 MHz logic analyzer/oscilloscope configured for ${report.serialParams}.`,
+        preconditions: `Connect a 3.3 V RS-485 transceiver (MAX3485/ISO3082) DI->GP0, RO->GP1, DE+/RE->GP2 on Raspberry Pi Pico 2 W (RP2350A Cortex-M33 @ 150 MHz DWT), or monitor A/B lines with a >= 1 MHz logic analyzer/oscilloscope configured for ${report.serialParams}.`,
         procedure:
           `1. Assert DE=1, wait 25 us transceiver turn-on guard, transmit valid 8-byte FC03 read request addressed to Slave ${report.slaveId} (${sidHex}) (${item.txHex || 'FC03 read reg 0x0000'}). ` +
-          `2. Immediately release DE=0 upon USART2 TC (transmission complete) and start DWT cycle counter. ` +
-          `3. Poll PA3 falling edge (~20 ns resolution) to timestamp turnaround_us, collect full RX frame until t3.5 + 1 char idle, validate CRC-16 (poly 0xA001). ` +
+          `2. Immediately release DE=0 upon PL011 UART0 BUSY clearing (final stop bit transmitted) and start Cortex-M33 DWT cycle counter. ` +
+          `3. Poll GP1 falling edge via single-cycle SIO (~6.7 ns at 150 MHz) to timestamp turnaround_us, collect full RX frame until t3.5 + 1 char idle, validate CRC-16 (poly 0xA001). ` +
           `4. Wait max(inter_frame_us, t3.5 + 500 us) between polls and repeat for the full cycle count (${item.framesSent} frames) to compute min, avg, p50, p95, max, and total jitter.`,
         acceptanceCriteria:
           'PASS if at least one valid-CRC Modbus reply is received with zero CRC errors/timeouts blocking baseline communication and post-test health passes. FAIL if the DUT fails to respond reliably or corrupts replies.',
@@ -57,7 +57,7 @@ export function getTestReproductionSpec(
           `DUT configured for ${report.serialParams} (${item.probeTarget}). Monitor RX recovery with a follow-up valid-CRC FC03 poll after each fault vector.`,
         procedure:
           'Execute 4 sequential physical fault injections, each followed by > (t3.5 + 4 ms) idle recovery and a valid-CRC liveness probe:\n' +
-          '  Vector 1 (UART BREAK): Drive TX/DI pin LOW continuously for 2000 us while DE=1, then restore USART2 AF and release DE=0.\n' +
+          '  Vector 1 (UART BREAK): Assert PL011 UART0 LCR_H BRK bit continuously for 2000 us while DE=1, then clear BRK and release DE=0.\n' +
           '  Vector 2 (Parity Inversion): Temporarily reconfigure transmitter parity to opposite parity (EVEN <-> ODD), transmit a valid Modbus ADU, then restore nominal parity.\n' +
           '  Vector 3 (2-Byte Runt): Transmit only the first 2 bytes ([SlaveID, FC]) then release DE=0.\n' +
           '  Vector 4 (CRC-16 Flip): XOR last CRC byte of a valid request with 0xFF and transmit.',
@@ -70,10 +70,10 @@ export function getTestReproductionSpec(
         objective:
           'Stress half-duplex RS-485 DE/RE direction-switching and UART overrun/collision recovery by actively driving colliding bytes onto the bus mid-reply (CR 7.1).',
         preconditions:
-          `Target Slave ${report.slaveId} on isolated bench RS-485 bus with A/B 120 ohm termination. Hardware edge detection on RX (PA3) is required for deterministic microsecond collision timing.`,
+          `Target Slave ${report.slaveId} on isolated bench RS-485 bus with A/B 120 ohm termination. Single-cycle SIO edge detection on RX (GP1) is required for deterministic microsecond collision timing.`,
         procedure:
-          `1. Transmit valid FC03 read frame (${item.probeTarget}) and release DE=0 immediately on TX shift-register empty (TC). ` +
-          `2. Poll PA3 falling edge to timestamp exact DUT start-bit onset. ` +
+          `1. Transmit valid FC03 read frame (${item.probeTarget}) on UART0 and release DE=0 immediately upon PL011 BUSY clearing. ` +
+          `2. Poll GP1 falling edge via SIO to timestamp exact DUT start-bit onset. ` +
           `3. Spin for exact collision delay (default 250 us) squarely inside the slave TX active window, re-assert DE=1, and transmit collision payload (01 03 00 00 FF FF) for 4 us turnaround guard + 6 bytes, then release DE=0. ` +
           `4. Wait t3.5 + 4 ms recovery idle and repeat for the full cycle count. Execute a final post-collision valid-CRC health probe.`,
         acceptanceCriteria:

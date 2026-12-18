@@ -231,7 +231,7 @@ export default function App() {
     useState<SimulatorSecurityProfile>('unprotected');
   const auditAbortRef = useRef<AbortController | null>(null);
 
-  // BlackPill BFI-1 Hardware Bench State
+  // Pico 2 W BFI-1 Hardware Bench State
   const [bfiInfo, setBfiInfo] = useState<BfiHelloResponse | null>(null);
   const [bfiPinCheckState, setBfiPinCheckState] = useState<BfiPinCheckResult | null>(null);
   const [bfiProbing, setBfiProbing] = useState(false);
@@ -490,7 +490,7 @@ export default function App() {
         setActiveModbusMapId('generic-3ph-monitor');
       }
       setModbusPolling(true);
-    } else if (descriptor?.simulatorProfile === 'bfi-blackpill') {
+    } else if (descriptor?.simulatorProfile === 'bfi-pico2w') {
       setViewMode('modbus');
       setModbusPolling(false);
     }
@@ -555,7 +555,7 @@ export default function App() {
         bytes: [],
         text: `Connected to ${selectedPort.label} at ${config.baudRate} ${config.dataBits}${config.parity[0].toUpperCase()}${config.stopBits}${config.passiveMode ? ' (Passive RS-485 Listen)' : ''}.`,
       });
-      if (selectedPort.simulatorProfile === 'bfi-blackpill' && !config.passiveMode) {
+      if (selectedPort.simulatorProfile === 'bfi-pico2w' && !config.passiveMode) {
         window.setTimeout(() => {
           void handleProbeBfi();
         }, 80);
@@ -1812,7 +1812,7 @@ export default function App() {
               auditReport={auditReport}
               auditError={auditError}
               isModbusSimulatorActive={selectedPort?.simulatorProfile === 'modbus-relay'}
-              isBfiSimulatorActive={selectedPort?.simulatorProfile === 'bfi-blackpill'}
+              isBfiSimulatorActive={selectedPort?.simulatorProfile === 'bfi-pico2w'}
               simSecurityProfile={simSecurityProfile}
               onChangeSimSecurityProfile={handleChangeSimSecurityProfile}
               bfiIntensity={bfiAuditIntensity}

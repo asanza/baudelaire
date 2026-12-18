@@ -1,39 +1,38 @@
-# Baudelaire BFI-1 Companion Firmware (Zephyr RTOS · BlackPill STM32F411CEU6)
+# Baudelaire BFI-1 Companion Firmware (Zephyr RTOS · Raspberry Pi Pico 2 W)
 
-Deterministic microsecond RS-485 Modbus RTU stress testing, timing characterization, and fault-injection firmware for the **WeAct BlackPill `STM32F411CEU6`**, controlled by **Baudelaire** over USB-C CDC ACM (`BFI/1.0` NDJSON).
+Deterministic microsecond RS-485 Modbus RTU stress testing, timing characterization, and fault-injection firmware for the **Raspberry Pi Pico 2 W (`RP2350A` ARM Cortex-M33)**, controlled by **Baudelaire** over native USB CDC ACM (`BFI/1.0` NDJSON).
+
+> **USB-Only Mode:** Wireless drivers (`CYW43439` Wi-Fi / BLE) are intentionally disabled in `prj.conf` right now so the board runs cleanly over USB with zero wireless firmware blobs required. Status telemetry and `abort` commands operate directly over USB.
 
 ---
 
 ## 1. What You Need
 
 ### Hardware
-1. **WeAct BlackPill `STM32F411CEU6`** (`blackpill_f411ce`, 25 MHz HSE crystal, USB-C port)
-2. **External RS-485 Transceiver** with manual `DE` / `/RE` control:
-   - **Recommended (Isolated / 3.3 V native):** `ISO3082`, `ADM2587E`, or `MAX3485` powered from `3V3`.
-   - **Standard 5 V module:** `MAX485` (`PA2` and `PA3` on STM32F411CEU6 are 5V-tolerant `FT` digital pins; bridge `DE` and `/RE` together to `PA1`).
+1. **Raspberry Pi Pico 2 W** (`rpi_pico2/rp2350a/m33/w`, `RP2350A` @ 150 MHz, native USB)
+2. **External 3.3 V RS-485 Transceiver** with manual `DE` / `/RE` control:
+   - **Recommended:** `MAX3485`, `SP3485`, or isolated `ISO3082` / `ADM2587E` powered from **`3V3(OUT)`**.
+   - **Electrical Safety Warning:** RP2350 GPIOs are strictly **3.3 V only** (NOT 5 V-tolerant). Do **not** wire an unbuffered 5 V `MAX485` `RO` pin directly to `GP1`.
 3. **120 Ω Termination Resistor** across `A` and `B` (if testing a single DUT on a short bench cable) and a **common `GND`** reference between transceiver and DUT.
-4. *(Optional)* An N-MOSFET across `A` and `B` (with `10 Ω` current-limiting resistors) driven by `PB0` for automated `bus_short` recovery testing.
+4. *(Optional)* An N-MOSFET across `A` and `B` (with `10 Ω` current-limiting resistors) driven by `GP3` for automated `bus_short` recovery testing.
 
-### Wiring Table (`BlackPill` ↔ `RS-485 Transceiver`)
+### Wiring Table (`Pico 2 W` ↔ `3.3 V RS-485 Transceiver`)
 
-| BlackPill Pin | Function | RS-485 Module Pin | Notes |
-| :--- | :--- | :--- | :--- |
-| **`USB-C` (`PA11`/`PA12`)** | USB OTG FS CDC ACM | Host PC | Connects directly to Baudelaire (`BFI/1.0`) |
-| **`PA2`** | `USART2_TX` | `DI` (TXD) | 5V-tolerant `FT` digital pin |
-| **`PA3`** | `USART2_RX` | `RO` (RXD) | Also polled directly at ~20 ns resolution for RX start bit |
-| **`PA1`** | `DE` / `/RE` GPIO | `DE` + `/RE` | Active-High TX, automatically dropped on `USART2_SR_TC` |
-| **`PB0`** *(optional)* | Bus Short Fault | Fault MOSFET Gate | Used only by `bus_short` mode |
-| **`PC13`** | On-board LED (`led0`) | — | Slow heartbeat idle, solid ON while executing a test |
-| **`PA0`** | On-board `KEY` (`sw0`) | — | Hardware emergency abort button |
-| **`3V3` / `5V` & `GND`** | Power | `VCC` & `GND` | Match your transceiver IC (`3V3` for MAX3485/ISO3082, `5V` for MAX485) |
+| Pico 2 W Pin | Physical Pin | Function | RS-485 Module Pin | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| **`USB`** | Micro-USB | RP2350 USB CDC ACM | Host PC | Connects directly to Baudelaire (`BFI/1.0`) |
+| **`GP0`** | Pin 1 | `UART0_TX` | `DI` (TXD) | 3.3 V CMOS output |
+| **`GP1`** | Pin 2 | `UART0_RX` | `RO` (RXD) | **3.3 V max** · Sampled via single-cycle SIO (~6.7 ns at 150 MHz) |
+| **`GP2`** | Pin 4 | `DE` / `/RE` GPIO | `DE` + `/RE` | Active-High TX, released when PL011 `BUSY` clears |
+| **`GP3`** *(optional)* | Pin 5 | Bus Short Fault | Fault MOSFET Gate | Used only by `bus_short` mode |
+| **`3V3(OUT)` & `GND`** | Pin 36 / 38 | Power | `VCC` & `GND` | Use native 3.3 V transceiver (`MAX3485` / `ISO3082`) |
 
 ---
 
 ## 2. Software Prerequisites
 
-1. **Zephyr RTOS Workspace & ARM SDK** (Zephyr 3.7+ / 4.x):
+1. **Zephyr RTOS Workspace & ARM SDK** (Zephyr 4.x with `rp2350` / `rpi_pico2` support):
    ```bash
-   # One-time Zephyr workspace setup (if you do not already have ~/zephyrproject)
    pip install west
    west init ~/zephyrproject
    cd ~/zephyrproject
@@ -41,36 +40,25 @@ Deterministic microsecond RS-485 Modbus RTU stress testing, timing characterizat
    west zephyr-export
    pip install -r ~/zephyrproject/zephyr/scripts/requirements.txt
    ```
-   Install the **Zephyr SDK** (`arm-zephyr-eabi` toolchain) per the official Zephyr Getting Started guide.
-2. **USB DFU Flashing Tool (`dfu-util`)**:
-   - **Linux:** `sudo apt install dfu-util`
-   - **macOS:** `brew install dfu-util`
-   - **Windows:** Install `dfu-util` (`winget install dfu-util` or Scoop/MSYS2). When the BlackPill is in DFU mode, use [Zadig](https://zadig.akeo.ie/) once to bind **`STM32 BOOTLOADER`** (`0483:DF11`) to the **WinUSB** driver.
+   Install the **Zephyr SDK** (`arm-zephyr-eabi` toolchain) per the official Zephyr Getting Started guide. Note that **no Infineon Wi-Fi blobs** are needed for USB-only builds.
 
 ---
 
-## 3. Build & Flash via USB DFU (`BOOT0`)
+## 3. Build & Flash via `BOOTSEL` (`.uf2`)
 
 Run from your Zephyr environment (with `ZEPHYR_BASE` exported or inside your `west` workspace):
 
 ```bash
-# Build for WeAct BlackPill STM32F411CEU6
-west build -p always -b blackpill_f411ce /path/to/baudelaire/firmware
+# Build for Raspberry Pi Pico 2 W (ARM Cortex-M33, USB-only)
+west build -p always -b rpi_pico2/rp2350a/m33/w /path/to/baudelaire/firmware
 ```
 
-Put the BlackPill into its built-in **USB ROM DFU bootloader** (no ST-Link needed):
-1. Hold down the **`BOOT0`** button on the BlackPill.
-2. Press and release **`NRST`** (Reset).
-3. Release **`BOOT0`**.
+Put the Pico 2 W into its built-in **RP2350 UF2 bootloader** (no debugger or drivers required):
+1. Unplug USB, hold down the white **`BOOTSEL`** button on the Pico 2 W, and plug the USB cable into your PC.
+2. Release **`BOOTSEL`** — the board mounts as a USB drive named **`RP2350`**.
+3. Copy `build/zephyr/zephyr.uf2` onto the **`RP2350`** drive (or run `west flash` / `picotool load build/zephyr/zephyr.uf2`).
 
-Flash the compiled image:
-```bash
-west flash
-# Or invoke dfu-util directly:
-dfu-util -d 0483:df11 -a 0 -s 0x08000000:leave -D build/zephyr/zephyr.bin
-```
-
-After resetting, the BlackPill enumerates on your PC as **`Baudelaire BFI-1 RS485 Probe`** (`/dev/ttyACM*` on Linux, `/dev/cu.usbmodem*` on macOS, or `COMx` on Windows). Open **Baudelaire → Modbus → Hardware Bench (BFI-1)** and click **Detect BFI-1 Probe**.
+After rebooting automatically, the Pico 2 W enumerates on your PC as **`Baudelaire BFI-1 RS485 Probe (Pico 2 W)`** (`/dev/ttyACM*` on Linux, `/dev/cu.usbmodem*` on macOS, or `COMx` on Windows). Open **Baudelaire → Hardware Bench (BFI-1)** and click **Detect BFI-1 Probe**.
 
 ---
 
@@ -78,13 +66,14 @@ After resetting, the BlackPill enumerates on your PC as **`Baudelaire BFI-1 RS48
 
 All commands and responses are newline-delimited JSON (`NDJSON`) over USB CDC ACM:
 
-- `{"bfi":"1.0","cmd":"hello"}` — Identify probe, MCU UID, firmware version, and capabilities.
-- `{"cmd":"pin_check"}` — Verify `PA3` RX idle state and `PA1` `DE/RE` toggle health.
+- `{"bfi":"1.0","cmd":"hello"}` — Identify probe, RP2350 chip UID, firmware version, and capabilities.
+- `{"cmd":"pin_check"}` — Verify `GP1` RX idle state, `GP2` `DE/RE` toggle health, and `150 MHz` DWT clock.
 - `{"cmd":"abort"}` — Immediately halt the active test and release `DE=0`.
 - `{"cmd":"run","mode":"timing_profile",...}` — Microsecond `DE-drop -> RX-start-bit` turnaround profiler (`min/avg/p50/p95/max/jitter_us`).
 - `{"cmd":"run","mode":"intra_frame_gap",...}` — Sub-millisecond `1.5T`/`3.5T` intra-character pause sweep (`gap_us_list`).
-- `{"cmd":"run","mode":"turnaround_collide",...}` — Catches DUT RX start bit at ~20 ns resolution, delays `delay_us`, and asserts `DE=1` mid-reply.
-- `{"cmd":"run","mode":"uart_bit_faults",...}` — Hardware `BREAK` pulse (`break_us`), inverted parity bit, 2-byte runt frame, and CRC flip + recovery check.
+- `{"cmd":"run","mode":"turnaround_collide",...}` — Catches DUT RX start bit via RP2350 SIO, delays `delay_us`, and asserts `DE=1` mid-reply.
+- `{"cmd":"run","mode":"uart_bit_faults",...}` — Hardware PL011 `BREAK` pulse (`break_us`), inverted parity bit, 2-byte runt frame, and CRC flip + recovery check.
 - `{"cmd":"run","mode":"line_saturation",...}` — Back-to-back mixed valid/corrupt/illegal-FC/noise frames with configurable `inter_frame_us`.
 - `{"cmd":"run","mode":"fuzz_sweep",...}` — Seeded SRAM protocol mutation fuzzer (`4–264 B` frames) with periodic health checkpoints.
-- `{"cmd":"run","mode":"bus_short",...}` — Optional `PB0` A/B short recovery test (`short_ms`).
+- `{"cmd":"run","mode":"batch_replay",...}` — Streams host-generated 64-frame grammar batches and returns per-frame reply outcomes.
+- `{"cmd":"run","mode":"bus_short",...}` — Optional `GP3` A/B short recovery test (`short_ms`).

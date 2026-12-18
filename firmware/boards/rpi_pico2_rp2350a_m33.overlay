@@ -1,0 +1,44 @@
+/*
+ * Fallback Devicetree overlay for Raspberry Pi Pico 2 (rpi_pico2/rp2350a/m33)
+ * Shares identical RP2350A UART0 (GP0/GP1), DE (GP2), Fault (GP3), and USB CDC ACM mapping.
+ */
+
+/ {
+	chosen {
+		/delete-property/ zephyr,console;
+		/delete-property/ zephyr,shell-uart;
+	};
+
+	aliases {
+		rs485-uart = &uart0;
+		rs485-de = &rs485_de_pin;
+		fault-short = &fault_short_pin;
+	};
+
+	bfi_outputs {
+		compatible = "gpio-leds";
+
+		rs485_de_pin: rs485_de_pin {
+			gpios = <&gpio0 2 GPIO_ACTIVE_HIGH>;
+			label = "RS485 DE/RE";
+		};
+
+		fault_short_pin: fault_short_pin {
+			gpios = <&gpio0 3 GPIO_ACTIVE_HIGH>;
+			label = "Bus Short Fault";
+		};
+	};
+};
+
+&zephyr_udc0 {
+	status = "okay";
+
+	cdc_acm_uart0: cdc_acm_uart0 {
+		compatible = "zephyr,cdc-acm-uart";
+	};
+};
+
+&uart0 {
+	current-speed = <115200>;
+	status = "okay";
+};

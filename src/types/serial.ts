@@ -8,7 +8,7 @@ export type TransportKind = 'simulator' | 'webserial' | 'electron';
 export type SimulatorProfile =
   | 'rs485-modbus'
   | 'modbus-relay'
-  | 'bfi-blackpill'
+  | 'bfi-pico2w'
   | 'vt100-shell'
   | 'telemetry-stream'
   | 'loopback';

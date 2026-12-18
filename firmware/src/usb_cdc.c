@@ -28,14 +28,14 @@ static const struct device *cdc_dev;
 static char isr_peek[96];
 static size_t isr_peek_len;
 
-/* Zephyr Next-Gen USB Device Context (BlackPill PA11/PA12 Full-Speed) */
+/* Zephyr Next-Gen USB Device Context (RP2350 Native Full-Speed USB) */
 USBD_DEVICE_DEFINE(bfi_usbd,
 		   DEVICE_DT_GET(DT_NODELABEL(zephyr_udc0)),
 		   0x2FE3, 0x0100);
 
 USBD_DESC_LANG_DEFINE(bfi_lang);
 USBD_DESC_MANUFACTURER_DEFINE(bfi_mfr, "Baudelaire Open Hardware");
-USBD_DESC_PRODUCT_DEFINE(bfi_product, "Baudelaire BFI-1 RS485 Probe");
+USBD_DESC_PRODUCT_DEFINE(bfi_product, "Baudelaire BFI-1 RS485 Probe (Pico 2 W)");
 USBD_DESC_CONFIG_DEFINE(bfi_fs_cfg_desc, "BFI-1 CDC ACM");
 USBD_CONFIGURATION_DEFINE(bfi_fs_config,
 			  USB_SCD_SELF_POWERED,

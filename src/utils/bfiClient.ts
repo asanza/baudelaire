@@ -311,7 +311,7 @@ export async function bfiHandshake(
       if (settled) return;
       settled = true;
       unsub();
-      reject(new Error('No BFI/1.0 handshake response from port (verify BlackPill firmware).'));
+      reject(new Error('No BFI/1.0 handshake response from port (verify Pico 2 W BFI-1 firmware).'));
     }, timeoutMs);
 
     void transport
@@ -348,7 +348,7 @@ export async function bfiPinCheck(
       if (settled) return;
       settled = true;
       unsub();
-      reject(new Error('Pin check timed out waiting for BlackPill response.'));
+      reject(new Error('Pin check timed out waiting for Pico 2 W BFI-1 response.'));
     }, timeoutMs);
 
     void transport.sendBytes(encodeNdjsonCommand({ cmd: 'pin_check' })).catch((err) => {

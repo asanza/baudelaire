@@ -1579,7 +1579,7 @@ export interface BfiGrammarProbe {
 
 /**
  * Generates map-aware, valid/corrupt Modbus RTU grammar vectors on the host for
- * high-speed streamed batch replay on BlackPill BFI-1.
+ * high-speed streamed batch replay on Pico 2 W BFI-1.
  */
 export function buildBfiGrammarVectors(
   map: ModbusRegisterMap,
@@ -1805,7 +1805,7 @@ export function buildBfiGrammarVectors(
 
 /**
  * Executes IEC 62443-4-2 SL-1 physical & data-link verification directly on a connected
- * STM32F411 BlackPill (`BFI-1`) hardware probe using sub-microsecond hardware timers.
+ * Raspberry Pi Pico 2 W (`BFI-1`, RP2350A Cortex-M33) hardware probe using sub-microsecond DWT/SIO timers.
  */
 export async function runBfiHardwareAudit(options: {
   map: ModbusRegisterMap;
@@ -1890,7 +1890,7 @@ export async function runBfiHardwareAudit(options: {
       frTitle: 'FR 7 · Resource Availability',
       name: `BFI-1 Microsecond RS-485 Turnaround Characterization (${executed.toLocaleString()} Cycles)`,
       description:
-        'Measures DE-drop to RX falling start-bit latency on USART2 using the BlackPill 96 MHz DWT cycle counter.',
+        'Measures DE-drop to RX falling start-bit latency on UART0 using the RP2350A 150 MHz DWT cycle counter and single-cycle SIO polling.',
       status: passed ? 'PASS' : 'FAIL',
       durationMs: Date.now() - t0,
       framesSent: executed,
@@ -2041,7 +2041,7 @@ export async function runBfiHardwareAudit(options: {
       frTitle: 'FR 7 · Resource Availability',
       name: `Deterministic Half-Duplex Turnaround Collision (${executed} Cycles @ 250 µs)`,
       description:
-        `Catches the DUT RX start bit at ~20 ns resolution and asserts RS-485 DE=1 250 µs later mid-reply across ${executed} cycles.`,
+        `Catches the DUT RX start bit via single-cycle SIO polling (~6.7 ns at 150 MHz) and asserts RS-485 DE=1 250 µs later mid-reply across ${executed} cycles.`,
       status: passed ? 'PASS' : 'FAIL',
       durationMs: Date.now() - t0,
       framesSent: collideFrames,
@@ -2095,7 +2095,7 @@ export async function runBfiHardwareAudit(options: {
       frTitle: 'FR 7 · Resource Availability',
       name: `100%-Duty Wire-Saturation Stress Burst (${executed.toLocaleString()} Frames)`,
       description:
-        `Streams ${executed.toLocaleString()} back-to-back mixed valid, bad-CRC, illegal-FC, and noise frames directly from BlackPill SRAM with zero inter-frame gap.`,
+        `Streams ${executed.toLocaleString()} back-to-back mixed valid, bad-CRC, illegal-FC, and noise frames directly from RP2350 SRAM with zero inter-frame gap.`,
       status: passed ? 'PASS' : 'FAIL',
       durationMs: Date.now() - t0,
       framesSent: executed + 1,
@@ -2326,7 +2326,7 @@ export async function runBfiHardwareAudit(options: {
     mapId: map.id,
     slaveId: sid,
     portLabel: `${portLabel} → ${bfiInfo.board}`,
-    serialParams: `${baud} 8${parity[0].toUpperCase()}${stopBits} (BFI-1 USART2)`,
+    serialParams: `${baud} 8${parity[0].toUpperCase()}${stopBits} (BFI-1 UART0)`,
     mappedPointsCount: map.entries.length,
     overallVerdict,
     summary: {

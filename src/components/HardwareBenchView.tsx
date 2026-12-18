@@ -2,7 +2,9 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
+  Check,
   CheckCircle2,
+  Copy,
   Cpu,
   Lock,
   Play,
@@ -90,12 +92,12 @@ const BFI_MODES: Array<{
   {
     id: 'fuzz_sweep',
     label: 'SRAM Mutation Fuzzer',
-    summary: 'Generates seeded 4–264 B mutated ADUs directly from BlackPill SRAM with periodic health checkpoints.',
+    summary: 'Generates seeded 4–264 B mutated ADUs directly from RP2350 SRAM with periodic health checkpoints.',
   },
   {
     id: 'bus_short',
     label: 'Bus Short Recovery',
-    summary: 'Pulses PB0 fault MOSFET across A/B (if fitted) for short_ms and checks RS-485 fail-safe recovery.',
+    summary: 'Pulses GP3 fault MOSFET across A/B (if fitted) for short_ms and checks RS-485 fail-safe recovery.',
   },
   {
     id: 'batch_replay',
@@ -159,6 +161,15 @@ export function HardwareBenchView({
 
   const [hoverSampleIdx, setHoverSampleIdx] = useState<number | null>(null);
   const [rawDrawerOpen, setRawDrawerOpen] = useState(false);
+  const [copiedBuildCmd, setCopiedBuildCmd] = useState(false);
+
+  const westBuildCmd = 'west build -p always -b rpi_pico2/rp2350a/m33/w firmware';
+
+  const handleCopyBuildCmd = () => {
+    void navigator.clipboard?.writeText(westBuildCmd);
+    setCopiedBuildCmd(true);
+    window.setTimeout(() => setCopiedBuildCmd(false), 1800);
+  };
 
   useEffect(() => {
     setSlaveId(activeMap.slaveId || 1);
@@ -282,7 +293,7 @@ export function HardwareBenchView({
         <div className="flex items-center gap-3 flex-wrap text-xs">
           <div className="flex items-center gap-1.5 font-semibold text-slate-900 dark:text-slate-100">
             <Cpu className="w-4 h-4 text-sky-600 dark:text-sky-400" />
-            <span>BlackPill BFI-1 Hardware Bench</span>
+            <span>Pico 2 W BFI-1 Hardware Bench</span>
           </div>
           <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">·</span>
           <span className={`font-medium ${statusTone}`}>{statusText}</span>
@@ -290,7 +301,7 @@ export function HardwareBenchView({
             <>
               <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">·</span>
               <span className="font-mono text-[11px] text-slate-600 dark:text-slate-300 tabular-nums">
-                {bfiInfo.board} / FW {bfiInfo.fw}
+                {bfiInfo.board} · {bfiInfo.mcu} · FW {bfiInfo.fw}
               </span>
             </>
           )}
@@ -402,7 +413,7 @@ export function HardwareBenchView({
           <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-3">
             <div className="flex items-center justify-between">
               <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                RS-485 Target Bus (USART2)
+                RS-485 Target Bus (UART0)
               </span>
               <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
                 T1.5 {timingBounds.t15Us} µs · T3.5 {timingBounds.t35Us} µs
@@ -691,13 +702,13 @@ export function HardwareBenchView({
           {passiveMode && (
             <div className="rounded-lg border border-rose-500/35 bg-rose-50/70 dark:bg-rose-950/25 px-3.5 py-2.5 text-xs text-rose-800 dark:text-rose-200 flex items-center gap-2">
               <Lock className="w-4 h-4 shrink-0" />
-              Disable Passive RS-485 Mode in the left sidebar to communicate with the BlackPill probe.
+              Disable Passive RS-485 Mode in the left sidebar to communicate with the Pico 2 W probe.
             </div>
           )}
 
           {!passiveMode && (
             <div className="rounded-lg border border-amber-500/30 bg-amber-50/60 dark:bg-amber-950/20 px-3.5 py-2 text-[11px] text-amber-800 dark:text-amber-300">
-              Bench Use Only: The BlackPill probe generates physical-layer framing violations, UART breaks, and mid-reply collisions on USART2 (PA2/PA3/PA1). Verify isolated/bench wiring before starting.
+              Bench Use &amp; 3.3 V Safety: The Pico 2 W probe injects physical framing faults and collisions on UART0 (GP0/GP1/GP2). RP2350 pins are 3.3 V only (not 5 V-tolerant) — use a 3.3 V transceiver (MAX3485 / ISO3082) on isolated bench wiring.
             </div>
           )}
 
@@ -719,9 +730,9 @@ export function HardwareBenchView({
                 <span>Hardware Pin Self-Check</span>
               </div>
               <div className="flex items-center gap-3 font-mono text-[11px] text-slate-600 dark:text-slate-300 tabular-nums">
-                <span>PA3 RX Idle: {pinCheck.rx_idle_high ? 'HIGH (Nominal)' : 'LOW (Check Wiring)'}</span>
+                <span>GP1 RX Idle: {pinCheck.rx_idle_high ? 'HIGH (Nominal)' : 'LOW (Check Wiring)'}</span>
                 <span aria-hidden="true">·</span>
-                <span>PA1 DE Toggle: {pinCheck.de_toggle_ok ? 'OK' : 'FAIL'}</span>
+                <span>GP2 DE Toggle: {pinCheck.de_toggle_ok ? 'OK' : 'FAIL'}</span>
                 {pinCheck.cpu_mhz && (
                   <>
                     <span aria-hidden="true">·</span>
@@ -738,7 +749,7 @@ export function HardwareBenchView({
               <div className="flex items-center justify-between text-xs">
                 <span className="font-medium text-slate-800 dark:text-slate-100 inline-flex items-center gap-1.5">
                   <Activity className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />
-                  Executing {activeModeMeta.label} on BlackPill...
+                  Executing {activeModeMeta.label} on Pico 2 W...
                 </span>
                 <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
                   {progress.done}/{progress.total} ({progressPct}%)
@@ -755,21 +766,46 @@ export function HardwareBenchView({
 
           {/* Onboarding / Pre-Handshake State */}
           {!bfiInfo && !isRunning && (
-            <div className="rounded-lg border border-dashed border-slate-300 dark:border-slate-800 p-8 text-center space-y-2.5">
+            <div className="rounded-lg border border-dashed border-slate-300 dark:border-slate-800 p-6 text-center space-y-3">
               <div className="text-sm font-semibold text-slate-800 dark:text-slate-100">
-                Connect &amp; Detect Your STM32F411 BlackPill Probe
+                Connect &amp; Detect Your Raspberry Pi Pico 2 W Probe
               </div>
-              <p className="text-xs text-slate-500 dark:text-slate-400 max-w-xl mx-auto leading-relaxed">
-                Flash the Zephyr project in <span className="font-mono">firmware/</span> via USB DFU (<span className="font-mono">BOOT0</span> + <span className="font-mono">NRST</span>), connect the BlackPill USB-C port (or choose the virtual BlackPill simulator in dev mode), and click <span className="font-medium text-slate-700 dark:text-slate-200">Detect BFI-1 Probe</span>.
+              <p className="text-xs text-slate-500 dark:text-slate-400 max-w-2xl mx-auto leading-relaxed">
+                Build the Zephyr USB-only firmware in <span className="font-mono">firmware/</span>, hold <span className="font-mono">BOOTSEL</span> while plugging in USB, copy <span className="font-mono">zephyr.uf2</span> to the <span className="font-mono">RP2350</span> drive (or select the virtual Pico 2 W simulator in dev mode), and click <span className="font-medium text-slate-700 dark:text-slate-200">Detect BFI-1 Probe</span>.
               </p>
-              <div className="pt-1 flex items-center justify-center gap-4 text-[11px] font-mono text-slate-500 dark:text-slate-400">
-                <span>PA2 → DI</span>
+              <div className="inline-flex items-center gap-2 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#101622] px-3 py-1.5 font-mono text-[11px] text-slate-700 dark:text-slate-300">
+                <span>{westBuildCmd}</span>
+                <button
+                  type="button"
+                  onClick={handleCopyBuildCmd}
+                  title="Copy west build command"
+                  className="inline-flex items-center gap-1 text-sky-600 dark:text-sky-400 hover:underline cursor-pointer"
+                >
+                  {copiedBuildCmd ? (
+                    <>
+                      <Check className="w-3.5 h-3.5" />
+                      <span>Copied</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3.5 h-3.5" />
+                      <span>Copy</span>
+                    </>
+                  )}
+                </button>
+              </div>
+              <div className="pt-1 flex flex-wrap items-center justify-center gap-3 text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                <span>GP0 → DI</span>
                 <span>·</span>
-                <span>PA3 → RO</span>
+                <span>GP1 → RO (3.3 V)</span>
                 <span>·</span>
-                <span>PA1 → DE/RE</span>
+                <span>GP2 → DE/RE</span>
                 <span>·</span>
-                <span>PA11/PA12 → USB-C</span>
+                <span>GP3 → Fault (Opt)</span>
+                <span>·</span>
+                <span>3V3(OUT)/GND → Transceiver</span>
+                <span>·</span>
+                <span>USB → Host PC</span>
               </div>
             </div>
           )}
@@ -975,7 +1011,7 @@ export function HardwareBenchView({
                         <StatCard label="Short Duration" value={result.short_ms ?? 0} unit="ms" />
                         <StatCard label="Pre-Short" value={result.pre_health_ok ? 'PASS' : 'FAIL'} unit={result.pre_latency_us ? `${result.pre_latency_us}µs` : ''} />
                         <StatCard label="Post-Short" value={result.post_health_ok ? 'PASS' : 'FAIL'} unit={result.post_latency_us ? `${result.post_latency_us}µs` : ''} />
-                        <StatCard label="Fault Pin" value="PB0" unit="GPIO" />
+                        <StatCard label="Fault Pin" value="GP3" unit="GPIO" />
                       </>
                     )}
                   </div>

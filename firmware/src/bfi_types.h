@@ -5,7 +5,8 @@
 #include <stdint.h>
 
 #define BFI_PROTO_VERSION "1.0"
-#define BFI_BOARD_NAME    "BFI-1-BlackPill-F411CE"
+#define BFI_BOARD_NAME    "BFI-1-Pico2W-RP2350"
+#define BFI_MCU_NAME      "RP2350A Cortex-M33"
 #define BFI_FW_VERSION    "1.0.0"
 
 #define BFI_MAX_FRAME_BYTES 264

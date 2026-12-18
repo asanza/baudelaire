@@ -252,10 +252,10 @@ static void send_hello_response(void)
 	}
 
 	usb_cdc_sendf(
-		"{\"bfi\":\"%s\",\"ok\":true,\"board\":\"%s\",\"fw\":\"%s\",\"mcu\":\"STM32F411CEU6\","
+		"{\"bfi\":\"%s\",\"ok\":true,\"board\":\"%s\",\"fw\":\"%s\",\"mcu\":\"%s\","
 		"\"uid\":\"%s\",\"features\":[\"timing_profile\",\"1.5t_gap\",\"collide_us\","
 		"\"uart_bit_faults\",\"line_saturation\",\"fuzz_sweep\",\"bus_short\",\"batch_replay\",\"pin_check\"]}",
-		BFI_PROTO_VERSION, BFI_BOARD_NAME, BFI_FW_VERSION, uid_hex);
+		BFI_PROTO_VERSION, BFI_BOARD_NAME, BFI_FW_VERSION, BFI_MCU_NAME, uid_hex);
 }
 
 void bfi_protocol_handle_line(const char *line)
