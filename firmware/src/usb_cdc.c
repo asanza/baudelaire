@@ -69,7 +69,15 @@ static void cdc_irq_handler(const struct device *dev, void *user_data)
 {
 	ARG_UNUSED(user_data);
 
-	while (uart_irq_update(dev) && uart_irq_is_pending(dev)) {
+	/* uart_irq_update() returns void since Zephyr 4.x and must be called
+	 * before every uart_irq_is_pending() check to refresh the IRQ flags.
+	 */
+	while (true) {
+		uart_irq_update(dev);
+		if (!uart_irq_is_pending(dev)) {
+			break;
+		}
+
 		if (uart_irq_rx_ready(dev)) {
 			uint8_t buf[64];
 			int recv_len = uart_fifo_read(dev, buf, sizeof(buf));
@@ -92,17 +100,19 @@ static void cdc_irq_handler(const struct device *dev, void *user_data)
 		}
 
 		if (uart_irq_tx_ready(dev)) {
-			uint8_t out[64];
-			uint32_t pulled = ring_buf_get(&cdc_tx_ring, out, sizeof(out));
-			if (pulled > 0) {
-				int wrote = uart_fifo_fill(dev, out, (int)pulled);
-				if (wrote < (int)pulled) {
-					for (int idx = wrote; idx < (int)pulled; idx++) {
-						while (uart_fifo_fill(dev, &out[idx], 1) == 0) {
-							k_busy_wait(5);
-						}
-					}
-				}
+			/* Hand the FIFO only what it accepts and leave the rest queued for
+			 * the next TX-ready callback. Never wait for space here: this
+			 * callback runs on the same work queue that drains the CDC ACM
+			 * FIFO, so busy-waiting for it deadlocks that cooperative queue
+			 * and starves every other thread (USB, network, main).
+			 */
+			uint8_t *chunk;
+			uint32_t claimed = ring_buf_get_claim(&cdc_tx_ring, &chunk, 64U);
+
+			if (claimed > 0U) {
+				int wrote = uart_fifo_fill(dev, chunk, (int)claimed);
+
+				(void)ring_buf_get_finish(&cdc_tx_ring, wrote > 0 ? (uint32_t)wrote : 0U);
 			} else {
 				uart_irq_tx_disable(dev);
 			}

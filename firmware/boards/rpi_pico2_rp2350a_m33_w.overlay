@@ -46,7 +46,7 @@
 	cdc_ncm_0: cdc_ncm_0 {
 		compatible = "zephyr,cdc-ncm-ethernet";
 		local-mac-address = [ 02 42 46 49 00 01 ];
-		remote-mac-address = "02:42:46:49:00:02";
+		remote-mac-address = "024246490002";
 	};
 
 	cdc_acm_uart0: cdc_acm_uart0 {

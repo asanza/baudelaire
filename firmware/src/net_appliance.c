@@ -66,8 +66,12 @@ static void ws_slots_init(void)
 static void ws_close_slot_locked(size_t idx)
 {
 	if (ws_clients[idx].sock >= 0) {
-		(void)websocket_disconnect(ws_clients[idx].sock);
-		(void)zsock_close(ws_clients[idx].sock);
+		/* Sockets handed over by the HTTP server must be released with
+		 * websocket_unregister(): it closes the websocket fd and the underlying
+		 * TCP socket. websocket_disconnect() only closes the websocket fd, which
+		 * leaked one net_context per session until new connections were refused.
+		 */
+		(void)websocket_unregister(ws_clients[idx].sock);
 	}
 	ws_clients[idx].sock = -1;
 	ws_clients[idx].active = false;
@@ -142,7 +146,7 @@ static void ws_broadcast_line(const char *line, size_t len)
 					     WEBSOCKET_OPCODE_DATA_TEXT,
 					     false,
 					     true,
-					     K_MSEC(250));
+					     250);
 		if (ret < 0) {
 			k_mutex_lock(&ws_clients_mutex, K_FOREVER);
 			if (ws_clients[i].active && ws_clients[i].sock == target_socks[i]) {
@@ -193,7 +197,7 @@ static void ws_rx_thread_fn(void *p1, void *p2, void *p3)
 	while (true) {
 		struct zsock_pollfd pfds[MAX_WS_CLIENTS];
 		size_t slot_map[MAX_WS_CLIENTS];
-		nfds_t nfds = 0;
+		int nfds = 0;
 
 		k_mutex_lock(&ws_clients_mutex, K_FOREVER);
 		for (size_t i = 0; i < MAX_WS_CLIENTS; i++) {
@@ -217,7 +221,7 @@ static void ws_rx_thread_fn(void *p1, void *p2, void *p3)
 			continue;
 		}
 
-		for (nfds_t j = 0; j < nfds; j++) {
+		for (int j = 0; j < nfds; j++) {
 			if (pfds[j].revents == 0) {
 				continue;
 			}

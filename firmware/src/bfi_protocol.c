@@ -11,6 +11,9 @@
 #include <zephyr/drivers/hwinfo.h>
 #include <zephyr/kernel.h>
 
+#include <boot/picoboot_constants.h>
+#include <pico/bootrom.h>
+
 /* Shared zero-heap ingress queue fed by both USB CDC ACM and WebSocket /ws */
 K_MSGQ_DEFINE(bfi_cmd_msgq, BFI_MAX_JSON_LINE, 2, 4);
 
@@ -275,6 +278,15 @@ void bfi_protocol_handle_line(const char *line)
 
 	if (strcmp(cmd, "hello") == 0) {
 		send_hello_response();
+		return;
+	}
+
+	if (strcmp(cmd, "bootsel") == 0) {
+		/* Reboot into the RP2350 UF2 bootloader so new firmware can be flashed without BOOTSEL */
+		usb_cdc_send_line("{\"event\":\"bootsel\",\"ok\":true}");
+		k_msleep(100);
+		(void)rom_reboot(REBOOT2_FLAG_REBOOT_TYPE_BOOTSEL | REBOOT2_FLAG_NO_RETURN_ON_SUCCESS,
+				 10, 0, 0);
 		return;
 	}
 
